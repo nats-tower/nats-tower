@@ -384,8 +384,16 @@ func initNATSAuthAccountsPendingCollection(ctx context.Context,
 	if err != nil && err != sql.ErrNoRows {
 		return nil, err
 	}
-	collection.ListRule = types.Pointer(rule + " && (account.teams:length = 0 || account.teams.members.id ?= @request.auth.id)")
-	collection.ViewRule = types.Pointer(rule + " && (account.teams:length = 0 || account.teams.members.id ?= @request.auth.id)")
+
+	// the account relation only has a `teams` field when teams are enabled,
+	// so only reference it in the rules in that case
+	accountTeamsRule := ""
+	if accountCollection.Fields.GetByName("teams") != nil {
+		accountTeamsRule = " && (account.teams:length = 0 || account.teams.members.id ?= @request.auth.id)"
+	}
+
+	collection.ListRule = types.Pointer(rule + accountTeamsRule)
+	collection.ViewRule = types.Pointer(rule + accountTeamsRule)
 	collection.CreateRule = nil
 	collection.UpdateRule = nil
 	collection.DeleteRule = nil
@@ -710,11 +718,18 @@ func initNATSAuthK8sAccessCollection(_ context.Context,
 		return nil, err
 	}
 
-	collection.ListRule = types.Pointer(rule + " && (account.teams:length = 0 || account.teams.members.id ?= @request.auth.id)")
-	collection.ViewRule = types.Pointer(rule + " && (account.teams:length = 0 || account.teams.members.id ?= @request.auth.id)")
-	collection.CreateRule = types.Pointer(rule + " && (account.teams:length = 0 || account.teams.members.id ?= @request.auth.id)")
-	collection.UpdateRule = types.Pointer(rule + " && (account.teams:length = 0 || account.teams.members.id ?= @request.auth.id)")
-	collection.DeleteRule = types.Pointer(rule + " && (account.teams:length = 0 || account.teams.members.id ?= @request.auth.id)")
+	// the account relation only has a `teams` field when teams are enabled,
+	// so only reference it in the rules in that case
+	accountTeamsRule := ""
+	if accountCollection.Fields.GetByName("teams") != nil {
+		accountTeamsRule = " && (account.teams:length = 0 || account.teams.members.id ?= @request.auth.id)"
+	}
+
+	collection.ListRule = types.Pointer(rule + accountTeamsRule)
+	collection.ViewRule = types.Pointer(rule + accountTeamsRule)
+	collection.CreateRule = types.Pointer(rule + accountTeamsRule)
+	collection.UpdateRule = types.Pointer(rule + accountTeamsRule)
+	collection.DeleteRule = types.Pointer(rule + accountTeamsRule)
 	collection.Indexes = types.JSONArray[string]{
 		"create unique index nats_auth_k8s_access_unique_acc_cluster_ns on nats_auth_k8s_access (account,cluster,namespace)",
 	}
