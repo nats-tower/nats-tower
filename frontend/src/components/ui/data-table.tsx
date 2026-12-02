@@ -33,7 +33,12 @@ import {
 
 type ColumnFiltersState = { id: string; value: unknown }[];
 
-interface DataTableProps<TData extends Record<string, any>> {
+// @tanstack/react-table v9 requires row data to satisfy its RowData
+// constraint (Record<string, any> | Array<any>), so `any` is mandated here.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- v9 RowData constraint
+type DataTableRow = Record<string, any>;
+
+interface DataTableProps<TData extends DataTableRow> {
 	columns: LegacyColumnDef<TData>[];
 	data: TData[];
 	addButton?: ReactElement;
@@ -41,7 +46,7 @@ interface DataTableProps<TData extends Record<string, any>> {
 	noRowsText?: string;
 }
 
-export function DataTable<TData extends Record<string, any>>({
+export function DataTable<TData extends DataTableRow>({
 	columns,
 	data,
 	addButton,
@@ -122,11 +127,11 @@ export function DataTable<TData extends Record<string, any>>({
 	);
 }
 
-interface DataTablePaginationProps<TData extends Record<string, any>> {
+interface DataTablePaginationProps<TData extends DataTableRow> {
 	table: LegacyReactTable<TData>;
 }
 
-export function DataTablePagination<TData extends Record<string, any>>({
+export function DataTablePagination<TData extends DataTableRow>({
 	table,
 }: DataTablePaginationProps<TData>) {
 	return (
