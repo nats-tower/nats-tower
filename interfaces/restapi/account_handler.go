@@ -8,10 +8,10 @@ import (
 	"strings"
 	"time"
 
+	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	jwt "github.com/nats-io/jwt/v2"
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
-	"github.com/pocketbase/pocketbase/core"
 
 	"github.com/nats-tower/nats-tower/interfaces/restapi/utils"
 	"github.com/nats-tower/nats-tower/natsauth"

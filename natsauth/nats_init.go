@@ -6,9 +6,9 @@ import (
 	"fmt"
 	"log/slog"
 
-	"github.com/pocketbase/dbx"
-	"github.com/pocketbase/pocketbase/core"
-	"github.com/pocketbase/pocketbase/tools/types"
+	"ganigeorgiev.com/pocketbase/dbx"
+	"ganigeorgiev.com/pocketbase/pocketbase/core"
+	"ganigeorgiev.com/pocketbase/pocketbase/tools/types"
 )
 
 func (m *NATSAuthModule) initNATSAuthCollections(app core.App) error {
@@ -129,7 +129,7 @@ func initNATSAuthOperatorsCollection(ctx context.Context, app core.App,
 	if teamsCollection != nil {
 		teamsRule = " && (teams:length = 0 || teams.members.id ?= @request.auth.id)"
 	}
-	
+
 	collection.ListRule = types.Pointer(rule + teamsRule)
 	collection.ViewRule = types.Pointer(rule + teamsRule)
 	collection.CreateRule = types.Pointer(rule + teamsRule)
@@ -241,12 +241,12 @@ func initNATSAuthAccountsCollection(ctx context.Context,
 	if err != nil && err != sql.ErrNoRows {
 		return nil, err
 	}
-	
+
 	var teamsRule string
 	if teamsCollection != nil {
 		teamsRule = " && (teams:length = 0 || teams.members.id ?= @request.auth.id)"
 	}
-	
+
 	collection.ListRule = types.Pointer(rule + teamsRule + " && name != 'SYS'")
 	collection.ViewRule = types.Pointer(rule + teamsRule + " && name != 'SYS'")
 	collection.CreateRule = types.Pointer(rule + teamsRule + " && name != 'SYS'")

@@ -3,9 +3,9 @@ package natsauth
 import (
 	"context"
 
+	"ganigeorgiev.com/pocketbase/dbx"
+	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	"github.com/nats-tower/nats-tower/application"
-	"github.com/pocketbase/dbx"
-	"github.com/pocketbase/pocketbase/core"
 )
 
 func (m *NATSAuthModule) GetOperator(ctx context.Context, url string) (*application.OperatorAuth, error) {

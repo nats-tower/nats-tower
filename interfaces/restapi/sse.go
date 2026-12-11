@@ -8,7 +8,7 @@ package restapi
 // 	"net/http"
 // 	"strings"
 
-// 	"github.com/pocketbase/pocketbase/core"
+// 	"ganigeorgiev.com/pocketbase/pocketbase/core"
 // )
 
 // type SSEEvent struct {

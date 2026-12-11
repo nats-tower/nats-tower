@@ -6,7 +6,7 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/pocketbase/pocketbase/core"
+	"ganigeorgiev.com/pocketbase/pocketbase/core"
 
 	"github.com/nats-tower/nats-tower/interfaces/restapi/utils"
 	"github.com/nats-tower/nats-tower/natsauth"

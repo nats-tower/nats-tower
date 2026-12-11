@@ -11,12 +11,12 @@ import (
 	"sync"
 	"time"
 
+	"ganigeorgiev.com/pocketbase/dbx"
+	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	"github.com/nats-io/jsm.go/natscontext"
 	"github.com/nats-io/jwt/v2"
 	"github.com/nats-io/nkeys"
 	"github.com/nats-tower/nats-tower/application"
-	"github.com/pocketbase/dbx"
-	"github.com/pocketbase/pocketbase/core"
 )
 
 var (
@@ -129,7 +129,7 @@ func CreateNATSAuthModule(ctx context.Context,
 				if err != nil {
 					return err
 				}
-				
+
 				// Generate the signing key
 				_, err = generateSigningKeyRecord(ctx, record, accountRecord.Id)
 				if err != nil {
@@ -165,7 +165,7 @@ func CreateNATSAuthModule(ctx context.Context,
 				if err != nil {
 					return err
 				}
-				
+
 				signingKeyID := record.GetString("signing_key")
 				var signingKeySeed string
 				scoped := false

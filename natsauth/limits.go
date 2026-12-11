@@ -4,9 +4,9 @@ import (
 	"context"
 	"fmt"
 
+	"ganigeorgiev.com/pocketbase/dbx"
+	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	jwt "github.com/nats-io/jwt/v2"
-	"github.com/pocketbase/dbx"
-	"github.com/pocketbase/pocketbase/core"
 )
 
 func (m *NATSAuthModule) getAccountLimits(_ context.Context,
