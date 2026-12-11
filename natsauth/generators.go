@@ -3,9 +3,9 @@ package natsauth
 import (
 	"context"
 
+	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	jwt "github.com/nats-io/jwt/v2"
 	"github.com/nats-io/nkeys"
-	"github.com/pocketbase/pocketbase/core"
 )
 
 func generateOperatorRecord(_ context.Context,

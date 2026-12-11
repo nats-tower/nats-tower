@@ -5,11 +5,11 @@ import (
 	"fmt"
 	"log/slog"
 
+	"ganigeorgiev.com/pocketbase/dbx"
+	"ganigeorgiev.com/pocketbase/pocketbase/core"
 	jwt "github.com/nats-io/jwt/v2"
 	"github.com/nats-io/nkeys"
 	"github.com/nats-tower/nats-tower/application"
-	"github.com/pocketbase/dbx"
-	"github.com/pocketbase/pocketbase/core"
 )
 
 func (m *NATSAuthModule) GetSysUserByURL(ctx context.Context,

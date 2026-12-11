@@ -8,11 +8,11 @@ import (
 	"log/slog"
 	"strings"
 
+	"ganigeorgiev.com/pocketbase/dbx"
+	"ganigeorgiev.com/pocketbase/pocketbase/core"
+	"ganigeorgiev.com/pocketbase/pocketbase/tools/types"
 	jwt "github.com/nats-io/jwt/v2"
 	"github.com/nats-io/nkeys"
-	"github.com/pocketbase/dbx"
-	"github.com/pocketbase/pocketbase/core"
-	"github.com/pocketbase/pocketbase/tools/types"
 )
 
 // decodeAccountClaimsResilient decodes account claims, repairing a known

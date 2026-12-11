@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"iter"
 
-	"github.com/pocketbase/pocketbase/core"
+	"ganigeorgiev.com/pocketbase/pocketbase/core"
 
 	"github.com/nats-tower/nats-tower/application"
 	"github.com/nats-tower/nats-tower/natsauth"

@@ -1,6 +1,6 @@
 package utils
 
-import "github.com/pocketbase/pocketbase/core"
+import "ganigeorgiev.com/pocketbase/pocketbase/core"
 
 func AddDefaultFieldsToCollection(collection *core.Collection) {
 	// add autodate/timestamp fields (created/updated)
