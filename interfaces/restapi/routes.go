@@ -8,7 +8,9 @@ import (
 	"runtime/debug"
 	"strings"
 
+	"ganigeorgiev.com/pocketbase/pocketbase/apis"
 	"ganigeorgiev.com/pocketbase/pocketbase/core"
+	"ganigeorgiev.com/pocketbase/pocketbase/tools/hook"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
@@ -27,6 +29,9 @@ type buildInfoAPI struct {
 // apiTokenRequestKey is the request store key under which a validated API
 // token record is kept so inner route middlewares can reuse it.
 const apiTokenRequestKey = "natsTowerAPIToken"
+
+// natsTowerAPIPrefix is the path prefix of the nats-tower REST API.
+const natsTowerAPIPrefix = "/api/nats-tower/"
 
 // bearerTokenFromRequest extracts the bearer token from the Authorization
 // header. The "Bearer" prefix is optional, mirroring PocketBase behavior.
@@ -114,6 +119,40 @@ func RegisterAPIRoutes(ctx context.Context,
 		// global middleware to inject stores, connections, etc
 		e.Set("natsauth", natsauthModule)
 		return e.Next()
+	})
+
+	// Note: PocketBase v0.42+ binds a global middleware (pbRejectUnknownToken)
+	// that rejects any request carrying an unknown/expired Authorization
+	// header with a 401, even on public endpoints. That breaks two things
+	// for us: (1) the frontend SDK always attaches its stored token, so a
+	// token that became invalid on the server side (e.g. after a password
+	// change) permanently locks the user out of the app; and (2) our
+	// installation routes authenticate their own bearer tokens (API tokens
+	// with the "nt_" prefix), which PocketBase does not know about.
+	//
+	// We therefore unbind PocketBase's middleware and bind an equivalent
+	// one with the same priority (so it runs at the same place in the
+	// chain, after the auth token has been loaded) that skips the
+	// nats-tower API paths. PocketBase-native routes keep their protection.
+	// Note: the replacement must use a different id, because Unbind marks
+	// the old id as excluded on the router root and loadMux would then
+	// also skip a replacement handler with the same id.
+	e.Router.Unbind(apis.DefaultRejectUnknownTokenMiddlewareId)
+	e.Router.Bind(&hook.Handler[*core.RequestEvent]{
+		Id:       "natsTowerRejectUnknownToken",
+		Priority: apis.DefaultRejectUnknownTokenMiddlewarePriority,
+		Func: func(e *core.RequestEvent) error {
+			if strings.HasPrefix(e.Request.URL.Path, natsTowerAPIPrefix) {
+				return e.Next()
+			}
+			// there is a token with the request but no associated auth record,
+			// meaning that most likely the token is unknown, invalid or expired
+			// (e.g. the user changed their password)
+			if e.Auth == nil && bearerTokenFromRequest(e) != "" {
+				return e.UnauthorizedError("", errors.New("unknown authorization token"))
+			}
+			return e.Next()
+		},
 	})
 
 	installationGroup := e.Router.Group("/api/nats-tower/installations/{installation_id}")

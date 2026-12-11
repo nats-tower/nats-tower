@@ -32,6 +32,15 @@ interface ErrorResponseData {
 }
 
 pb.afterSend = (response: Response, data: ErrorResponseData) => {
+	if (response.status === 401) {
+		// PocketBase rejects any request carrying an unknown/expired
+		// authorization token with a 401 (even on public endpoints). If the
+		// locally stored token became invalid on the server side, every
+		// request would keep failing with it attached. Clear the auth store
+		// so the client recovers and the user can sign in again.
+		pb.authStore.clear();
+	}
+
 	if (response.status !== 200 && response.status !== 204) {
 		// Example data
 		// {
