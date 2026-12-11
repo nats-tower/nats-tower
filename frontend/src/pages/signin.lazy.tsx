@@ -1,5 +1,6 @@
 import { createLazyFileRoute, useNavigate } from "@tanstack/react-router";
 import type { AuthMethodsList, RecordAuthResponse } from "pocketbase";
+import { ClientResponseError } from "pocketbase";
 import { useEffect, useState } from "react";
 
 import { Button } from "@/components/ui/button";
@@ -71,10 +72,29 @@ const UserLoginForm = () => {
 				const isAdmin = form["admin-auth"][1].checked;
 
 				try {
-					if (isAdmin) {
-						await pb.collection("_superusers").authWithPassword(email, password);
-					} else {
-						await pb.collection("users").authWithPassword(email, password);
+					const signIn = async () => {
+						if (isAdmin) {
+							await pb.collection("_superusers").authWithPassword(email, password);
+						} else {
+							await pb.collection("users").authWithPassword(email, password);
+						}
+					};
+
+					try {
+						await signIn();
+					} catch (error) {
+						// A stale stored token makes PocketBase reject every request
+						// (including auth-with-password) with a 401. The afterSend hook
+						// clears the auth store on 401, so retry once without it.
+						if (
+							error instanceof ClientResponseError &&
+							error.status === 401
+						) {
+							pb.authStore.clear();
+							await signIn();
+						} else {
+							throw error;
+						}
 					}
 
 					navigate({ to: getRedirectAfterSignIn() });
@@ -158,6 +178,11 @@ function LoginForm() {
 	const hasSocialAuth: boolean = !!authProviders?.oauth2.providers?.length;
 
 	useEffect(() => {
+		// Drop any stale stored token up front: since PocketBase v0.42,
+		// requests carrying an unknown/expired token are rejected with a
+		// 401 even on public endpoints, which would otherwise make
+		// listAuthMethods (and thus the login form) fail permanently.
+		pb.authStore.clear();
 		pb.collection("users")
 			.listAuthMethods()
 			.then((result) => {
