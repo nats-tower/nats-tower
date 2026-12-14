@@ -14,7 +14,8 @@
 // Package jsm provides client helpers for managing and interacting with NATS JetStream
 package jsm
 
-//go:generate go run api/gen.go
+//go:generate go run api/gen_dereference.go
+//go:generate go run registry/gen.go
 
 import (
 	"encoding/json"
@@ -27,9 +28,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nats-io/nats.go"
-
 	"github.com/nats-io/jsm.go/api"
+	"github.com/nats-io/jsm.go/registry/validator"
+	"github.com/nats-io/nats.go"
 )
 
 // ErrNoExprLangBuild warns that expression matching is disabled when compiling
@@ -58,7 +59,7 @@ type apiIterableRequest interface {
 // the jetstream api types.  Validate() will force validator all
 // of these on every jsonRequest
 type apiValidatable interface {
-	Validate(...api.StructValidator) (valid bool, errors []string)
+	Validate(...validator.StructValidator) (valid bool, errors []string)
 	SchemaType() string
 }
 
@@ -151,6 +152,8 @@ func isValidSubjectPrefix(s string) bool {
 
 // APISubject returns API subject with prefix applied.
 // subject must begin with "$JS.API"; if it does not the subject is returned unchanged.
+//
+// See StripAPISubject and registry.NormalizeAPISubject for the reverse.
 func APISubject(subject string, prefix string, domain string) string {
 	if domain != "" {
 		trimmed := strings.TrimPrefix(subject, "$JS.API")
@@ -171,6 +174,51 @@ func APISubject(subject string, prefix string, domain string) string {
 	}
 
 	return prefix + trimmed
+}
+
+// StripAPISubject is the reverse of APISubject, it removes a known domain or prefix from subject and returns the
+// equivalent "$JS.API" subject. When domain is set it takes precedence over prefix, as in APISubject.
+// If subject does not start with the domain or prefix it is returned unchanged.
+//
+// See registry.NormalizeAPISubject when the domain or prefix is not known.
+func StripAPISubject(subject string, prefix string, domain string) string {
+	if domain != "" {
+		rest, ok := strings.CutPrefix(subject, "$JS.")
+		if !ok {
+			return subject
+		}
+
+		rest, ok = strings.CutPrefix(rest, domain)
+		if !ok {
+			return subject
+		}
+
+		rest, ok = strings.CutPrefix(rest, ".API")
+		if !ok {
+			return subject
+		}
+
+		if rest != "" && rest[0] != '.' {
+			return subject
+		}
+
+		return "$JS.API" + rest
+	}
+
+	if prefix == "" {
+		return subject
+	}
+
+	rest, ok := strings.CutPrefix(subject, prefix)
+	if !ok {
+		return subject
+	}
+
+	if rest != "" && rest[0] != '.' {
+		return subject
+	}
+
+	return "$JS.API" + rest
 }
 
 // EventSubject returns Event subject with prefix applied.
@@ -399,6 +447,38 @@ func ParseDuration(d string) (time.Duration, error) {
 	}
 
 	return time.Duration(neg) * r, nil
+}
+
+var semVerRe = regexp.MustCompile(`\Av?([0-9]+)\.?([0-9]+)?\.?([0-9]+)?`)
+
+func versionComponents(version string) (major, minor, patch int, err error) {
+	m := semVerRe.FindStringSubmatch(version)
+	if m == nil {
+		return 0, 0, 0, errors.New("invalid semver")
+	}
+	major, err = strconv.Atoi(m[1])
+	if err != nil {
+		return -1, -1, -1, err
+	}
+	minor, err = strconv.Atoi(m[2])
+	if err != nil {
+		return -1, -1, -1, err
+	}
+	patch, err = strconv.Atoi(m[3])
+	if err != nil {
+		return -1, -1, -1, err
+	}
+	return major, minor, patch, err
+}
+
+// versionIsAtLeast checks if a server version string like 2.15.0-preview.1 meets a minimum version
+func versionIsAtLeast(version string, major, minor, patch int) bool {
+	smajor, sminor, spatch, _ := versionComponents(version)
+	if smajor < major || (smajor == major && sminor < minor) || (smajor == major && sminor == minor && spatch < patch) {
+		return false
+	}
+
+	return true
 }
 
 // FilterServerMetadata copies metadata with the server generated metadata removed

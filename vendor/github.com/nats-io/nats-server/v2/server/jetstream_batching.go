@@ -1,4 +1,4 @@
-// Copyright 2025 The NATS Authors
+// Copyright 2025-2026 The NATS Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"math/big"
 	"path/filepath"
@@ -129,8 +130,14 @@ func getBatchStoreDir(storeDir, streamName, batchId string) (string, string) {
 func newBatchStore(mset *stream, batchId string, replicas int, storage StorageType, storeDir, streamName string) (StreamStore, error) {
 	if replicas == 1 && storage == FileStorage {
 		bname, storeDir := getBatchStoreDir(storeDir, streamName, batchId)
-		fcfg := FileStoreConfig{AsyncFlush: true, BlockSize: defaultLargeBlockSize, StoreDir: storeDir}
 		s := mset.srv
+		fcfg := FileStoreConfig{
+			AsyncFlush:  true,
+			SyncOnFlush: true,
+			BlockSize:   defaultLargeBlockSize,
+			StoreDir:    storeDir,
+			srv:         s,
+		}
 		prf := s.jsKeyGen(s.getOpts().JetStreamKey, mset.acc.Name)
 		if prf != nil {
 			// We are encrypted here, fill in correct cipher selection.
@@ -421,6 +428,18 @@ type batchExpectedPerSubject struct {
 	clseq uint64 // Clustered proposal sequence.
 }
 
+// copyCounterSources returns a deep copy of the given counter sources.
+func copyCounterSources(src CounterSources) CounterSources {
+	if src == nil {
+		return nil
+	}
+	dst := make(CounterSources, len(src))
+	for stream, subjects := range src {
+		dst[stream] = maps.Clone(subjects)
+	}
+	return dst
+}
+
 func (diff *batchStagedDiff) commit(mset *stream) {
 	if len(diff.msgIds) > 0 {
 		ts := time.Now().UnixNano()
@@ -484,7 +503,6 @@ func (diff *batchStagedDiff) commit(mset *stream) {
 }
 
 type batchApply struct {
-	mu         sync.Mutex
 	id         string            // ID of the current batch.
 	count      uint64            // Number of entries in the batch, for consistency checks.
 	entries    []*CommittedEntry // Previous entries that are part of this batch.
@@ -492,9 +510,8 @@ type batchApply struct {
 	maxApplied uint64            // Applied value before the entry containing the first message of the batch.
 }
 
-// clearBatchStateLocked clears in-memory apply-batch-related state.
-// batch.mu lock should be held.
-func (batch *batchApply) clearBatchStateLocked() {
+// clearBatchState clears in-memory apply-batch-related state.
+func (batch *batchApply) clearBatchState() {
 	batch.id = _EMPTY_
 	batch.count = 0
 	batch.entries = nil
@@ -504,8 +521,7 @@ func (batch *batchApply) clearBatchStateLocked() {
 
 // rejectBatchStateLocked rejects the batch and clears in-memory apply-batch-related state.
 // Corrects mset.clfs to take the failed batch into account.
-// batch.mu lock should be held.
-func (batch *batchApply) rejectBatchStateLocked(mset *stream) {
+func (batch *batchApply) rejectBatchState(mset *stream) {
 	mset.clMu.Lock()
 	mset.clfs += batch.count
 	mset.clMu.Unlock()
@@ -513,13 +529,7 @@ func (batch *batchApply) rejectBatchStateLocked(mset *stream) {
 	for _, bce := range batch.entries {
 		bce.ReturnToPool()
 	}
-	batch.clearBatchStateLocked()
-}
-
-func (batch *batchApply) rejectBatchState(mset *stream) {
-	batch.mu.Lock()
-	defer batch.mu.Unlock()
-	batch.rejectBatchStateLocked(mset)
+	batch.clearBatchState()
 }
 
 // checkMsgHeadersPreClusteredProposal checks the message for expected/consistency headers.
@@ -532,6 +542,12 @@ func checkMsgHeadersPreClusteredProposal(
 ) ([]byte, []byte, uint64, *ApiError, error) {
 	var incr *big.Int
 	var hasSchedule bool
+
+	// Do this before staging any proposal state. All clustered publish paths,
+	// including atomic and fast batches, use this helper.
+	if mset.store.Type() == FileStorage && isFileStoreMsgTooLarge(fileStoreMsgSize(subject, hdr, msg)) {
+		return hdr, msg, 0, NewJSStreamStoreFailedError(ErrMsgTooLarge), ErrMsgTooLarge
+	}
 
 	// Some header checks must be checked pre proposal.
 	if len(hdr) > 0 {
@@ -612,6 +628,12 @@ func checkMsgHeadersPreClusteredProposal(
 			}
 			mset.ddMu.Unlock()
 		}
+
+		// Non-sourced messages aren't allowed to have the stream source header.
+		if !sourced && len(sliceHeader(JSStreamSource, hdr)) > 0 {
+			apiErr := NewJSMessageSourceHdrNotAllowedError()
+			return hdr, msg, 0, apiErr, apiErr
+		}
 	}
 
 	// Apply increment for counter.
@@ -631,9 +653,9 @@ func checkMsgHeadersPreClusteredProposal(
 			initial = *counter.total
 			sources = counter.sources
 		} else if counter, ok = mset.clusteredCounterTotal[subject]; ok {
-			initial = *counter.total
-			sources = counter.sources
 			// Make an explicit copy to separate the staged data from what's committed.
+			initial.Set(counter.total)
+			sources = copyCounterSources(counter.sources)
 			// Don't need to initialize all values, they'll be overwritten later.
 			counter = &msgCounterRunningTotal{ops: counter.ops}
 		} else {
@@ -676,7 +698,7 @@ func checkMsgHeadersPreClusteredProposal(
 			if sources == nil {
 				sources = map[string]map[string]string{}
 			}
-			if _, ok = sources[origStream]; !ok {
+			if sources[origStream] == nil {
 				sources[origStream] = map[string]string{}
 			}
 			prevVal := sources[origStream][origSubj]
@@ -745,7 +767,7 @@ func checkMsgHeadersPreClusteredProposal(
 			// Allow override of the subject used for the check.
 			seqSubj := subject
 			if optSubj := getExpectedLastSeqPerSubjectForSubject(hdr); optSubj != _EMPTY_ {
-				seqSubj = optSubj
+				seqSubj = copyString(optSubj)
 			}
 
 			// The subject is already written to in this batch, we can't allow
@@ -777,12 +799,7 @@ func checkMsgHeadersPreClusteredProposal(
 				}
 				e.clseq = mset.clseq
 			} else {
-				var smv StoreMsg
-				var fseq uint64
-				sm, err := mset.store.LoadLastMsg(seqSubj, &smv)
-				if sm != nil {
-					fseq = sm.seq
-				}
+				fseq, err := mset.store.LoadLastSeq(seqSubj)
 				if err == ErrStoreMsgNotFound && seq == 0 {
 					fseq, err = 0, nil
 				}
@@ -1028,25 +1045,16 @@ func checkMsgHeadersPreClusteredProposal(
 // mset.clMu lock must be held.
 func recalculateClusteredSeq(mset *stream, needStreamLock bool) (lseq uint64) {
 	// Need to unlock and re-acquire the locks in the proper order.
-	mset.clMu.Unlock()
-	// Locking order is stream -> batchMu -> clMu
+	// Locking order is stream -> clMu
 	if needStreamLock {
+		mset.clMu.Unlock()
 		mset.mu.RLock()
+		mset.clMu.Lock()
 	}
-	batch := mset.batchApply
-	var batchCount uint64
-	if batch != nil {
-		batch.mu.Lock()
-		batchCount = batch.count
-	}
-	mset.clMu.Lock()
 	// Re-capture
 	lseq = mset.lseq
-	mset.clseq = lseq + mset.clfs + batchCount
+	mset.clseq = lseq + mset.clfs
 	// Keep hold of the mset.clMu, but unlock the others.
-	if batch != nil {
-		batch.mu.Unlock()
-	}
 	if needStreamLock {
 		mset.mu.RUnlock()
 	}
@@ -1058,11 +1066,11 @@ func recalculateClusteredSeq(mset *stream, needStreamLock bool) (lseq uint64) {
 // mset.clMu lock must be held.
 func commitSingleMsg(
 	diff *batchStagedDiff, mset *stream, subject string, reply string, hdr []byte, msg []byte, name string,
-	jsa *jsAccount, mt *msgTrace, node RaftNode, replicas int, lseq uint64,
+	jsa *jsAccount, mt *msgTrace, node RaftNode, term uint64, replicas int, lseq uint64,
 ) error {
 	// Do proposal.
 	esm := encodeStreamMsgAllowCompress(subject, reply, hdr, msg, mset.clseq, time.Now().UnixNano(), false)
-	if err := node.Propose(esm); err != nil {
+	if err := node.Propose(term, esm); err != nil {
 		return err
 	}
 

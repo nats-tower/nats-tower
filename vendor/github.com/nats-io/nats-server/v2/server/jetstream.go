@@ -19,7 +19,6 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"math"
 	"os"
@@ -50,6 +49,11 @@ type JetStreamConfig struct {
 	CompressOK   bool          `json:"compress_ok,omitempty"`   // CompressOK indicates if compression is supported
 	UniqueTag    string        `json:"unique_tag,omitempty"`    // UniqueTag is the unique tag assigned to this instance
 	Strict       bool          `json:"strict,omitempty"`        // Strict indicates if strict JSON parsing is performed
+
+	// maxStorePending is set when MaxStore was derived from the available disk
+	// space rather than configured, and has not been adjusted yet for the space
+	// that recovered streams already occupy. See finalizeDynamicMaxStore.
+	maxStorePending bool
 }
 
 // Statistics about JetStream for this server.
@@ -126,6 +130,15 @@ type jetStream struct {
 
 	// System level request to purge a stream move
 	accountPurge *subscription
+
+	// Debounced reconcile of assignments for peers that became selectable.
+	// Has its own lock so signaling is cheap and never contends on the JS lock.
+	prMu    sync.Mutex
+	prPeers map[string]struct{}
+	// Meta peers that were just added but that we can't place on yet, because
+	// we have no STATSZ for them. Their first STATSZ moves them into prPeers.
+	prNewPeers map[string]struct{}
+	prRunning  bool
 
 	// Some bools regarding general state.
 	metaRecovering bool
@@ -516,6 +529,10 @@ func (s *Server) enableJetStream(cfg JetStreamConfig) error {
 		return err
 	}
 
+	// All file based streams have been recovered, so we now know how much of
+	// the disk we already occupy and can settle on a dynamic limit.
+	js.finalizeDynamicMaxStore()
+
 	// If we are in clustered mode go ahead and start the meta controller.
 	if !standAlone || canExtend {
 		if err := s.enableJetStreamClustering(); err != nil {
@@ -529,6 +546,30 @@ func (s *Server) enableJetStream(cfg JetStreamConfig) error {
 	js.setStarted()
 
 	return nil
+}
+
+// finalizeDynamicMaxStore settles a dynamic max store limit once all file based
+// streams have been recovered. diskAvailable only reports free space, so add back
+// what we occupy ourselves to keep the limit stable across restarts.
+func (js *jetStream) finalizeDynamicMaxStore() {
+	js.mu.Lock()
+	if !js.config.maxStorePending {
+		js.mu.Unlock()
+		return
+	}
+	// From here on the limit is real and can be enforced, see sufficientResources.
+	js.config.maxStorePending = false
+	recovered := atomic.LoadInt64(&js.storeUsed)
+	if recovered <= 0 {
+		js.mu.Unlock()
+		return
+	}
+	// diskAvailable is already scaled down to 75% of what is free, so scale the
+	// recovered bytes the same way before adding them back.
+	maxStore := addSaturate(js.config.MaxStore, recovered/4*3)
+	js.config.MaxStore = maxStore
+	atomic.StoreInt64(&js.storeMax, maxStore)
+	js.mu.Unlock()
 }
 
 const jsNoExtend = "no_extend"
@@ -595,8 +636,19 @@ func (s *Server) checkJetStreamExports() {
 
 func (s *Server) setupJetStreamExports() {
 	// Setup our internal system export.
-	if err := s.SystemAccount().AddServiceExport(jsAllAPI, nil); err != nil {
+	sacc := s.SystemAccount()
+	if err := sacc.AddServiceExport(jsAllAPI, nil); err != nil {
 		s.Warnf("Error setting up jetstream service exports: %v", err)
+	}
+	// Map the domain prefixed API too, so an isolated JetStream is addressable by
+	// domain like an account is. Unprefixed always means this server's own JetStream.
+	if domain := s.getOpts().JetStreamDomain; domain != _EMPTY_ {
+		src, dest := fmt.Sprintf(jsDomainAPI, domain), jsAllAPI
+		if err := sacc.AddMapping(src, dest); err != nil {
+			s.Errorf("Error adding JetStream domain mapping to system account: %v", err)
+		} else {
+			s.Debugf("Adding JetStream Domain Mapping %q -> %s to system account", src, dest)
+		}
 	}
 }
 
@@ -716,7 +768,7 @@ func (s *Server) disableJetStream(deleteState bool) error {
 func (s *Server) enableJetStreamAccounts() error {
 	// Reuse the same task workers across all accounts, so that we don't explode
 	// with a large number of goroutines on multi-account systems.
-	tq := parallelTaskQueue(len(dios))
+	tq := parallelTaskQueue(min(64, s.diskIOSemaphore().cap()))
 	defer close(tq)
 
 	// If we have no configured accounts setup then setup imports on global account.
@@ -1030,10 +1082,28 @@ func (s *Server) shutdownJetStream() {
 	js.accountPurge = nil
 	// Signal we are shutting down.
 	js.shuttingDown = true
+	var qch chan struct{}
+	var stopped chan struct{}
+	if cc := js.cluster; cc != nil && cc.qch != nil {
+		qch, stopped = cc.qch, cc.stopped
+		cc.qch, cc.stopped = nil, nil
+	}
 	js.mu.Unlock()
 
 	if accPurgeSub != nil {
 		s.sysUnsubscribe(accPurgeSub)
+	}
+
+	// If we were clustered signal the monitor cluster go routine.
+	// We will wait for a bit for it to close, before removing the accounts' JetStream.
+	// Do this without the lock.
+	if qch != nil {
+		close(qch) // Must be close() to signal *all* listeners
+		select {
+		case <-stopped:
+		case <-time.After(10 * time.Second):
+			s.Warnf("Did not receive signal for successful shutdown of cluster routine")
+		}
 	}
 
 	for _, a := range accounts {
@@ -1045,14 +1115,12 @@ func (s *Server) shutdownJetStream() {
 	js.mu.Lock()
 	js.accounts = nil
 
-	var qch chan struct{}
-	var stopped chan struct{}
 	if cc := js.cluster; cc != nil {
-		if cc.qch != nil {
-			qch, stopped = cc.qch, cc.stopped
-			cc.qch, cc.stopped = nil, nil
-		}
 		js.stopUpdatesSub()
+		if cc.metaRescue != nil {
+			s.sysUnsubscribe(cc.metaRescue)
+			cc.metaRescue = nil
+		}
 		if cc.c != nil {
 			cc.c.closeConnection(ClientClosed)
 			cc.c = nil
@@ -1062,18 +1130,6 @@ func (s *Server) shutdownJetStream() {
 		s.jsClustered.Store(false)
 	}
 	js.mu.Unlock()
-
-	// If we were clustered signal the monitor cluster go routine.
-	// We will wait for a bit for it to close.
-	// Do this without the lock.
-	if qch != nil {
-		close(qch) // Must be close() to signal *all* listeners
-		select {
-		case <-stopped:
-		case <-time.After(10 * time.Second):
-			s.Warnf("Did not receive signal for successful shutdown of cluster routine")
-		}
-	}
 }
 
 // JetStreamConfig will return the current config. Useful if the system
@@ -1192,6 +1248,24 @@ func (a *Account) EnableJetStream(limits map[string]JetStreamAccountLimits, tq c
 	jsa := &jsAccount{js: js, account: a, limits: limits, streams: make(map[string]*stream), sendq: sendq, usage: make(map[string]*jsaStorage)}
 	jsa.storeDir = filepath.Join(js.config.StoreDir, a.Name)
 
+	// Make sure the account's streams directory exists before the account is
+	// published, so that stream creation can't race with its setup. Do this
+	// before starting the usage timer and subscription below, so there is
+	// nothing to tear down if it fails.
+	sdir := filepath.Join(jsa.storeDir, streamsDir)
+	hasState := false
+	if _, err := os.Stat(sdir); err == nil {
+		hasState = true
+	} else if os.IsNotExist(err) {
+		if err := os.MkdirAll(sdir, defaultDirPerms); err != nil {
+			js.mu.Unlock()
+			return fmt.Errorf("could not create storage streams directory - %v", err)
+		}
+	} else {
+		js.mu.Unlock()
+		return fmt.Errorf("could not create storage streams directory - %v", err)
+	}
+
 	// A single server does not need to do the account updates at this point.
 	if js.cluster != nil || !s.standAloneMode() {
 		jsa.usageMu.Lock()
@@ -1229,17 +1303,7 @@ func (a *Account) EnableJetStream(limits map[string]JetStreamAccountLimits, tq c
 	// Clean up any old snapshots that were orphaned while staging.
 	os.RemoveAll(filepath.Join(js.config.StoreDir, snapStagingDir))
 
-	sdir := filepath.Join(jsa.storeDir, streamsDir)
-	if _, err := os.Stat(sdir); os.IsNotExist(err) {
-		if err := os.MkdirAll(sdir, defaultDirPerms); err != nil {
-			return fmt.Errorf("could not create storage streams directory - %v", err)
-		}
-		// Just need to make sure we can write to the directory.
-		// Remove the directory will create later if needed.
-		os.RemoveAll(sdir)
-		// when empty remove parent directory, which may have been created as well
-		os.Remove(jsa.storeDir)
-	} else {
+	if hasState {
 		// Restore any state here.
 		s.Debugf("Recovering JetStream state for account %q", a.Name)
 	}
@@ -1283,16 +1347,10 @@ func (a *Account) EnableJetStream(limits map[string]JetStreamAccountLimits, tq c
 				buf = nbuf
 			}
 
-			var cfg FileConsumerInfo
-			decoder := json.NewDecoder(bytes.NewReader(buf))
-			decoder.DisallowUnknownFields()
-			strictErr := decoder.Decode(&cfg)
-			if strictErr != nil {
-				cfg = FileConsumerInfo{}
-				if err := json.Unmarshal(buf, &cfg); err != nil {
-					s.Warnf("    Error unmarshalling consumer metafile %q: %v", metafile, err)
-					continue
-				}
+			cfg, strictErr, err := decodeConfig[FileConsumerInfo](buf)
+			if err != nil {
+				s.Warnf("    Error unmarshalling consumer metafile %q: %v", metafile, err)
+				continue
 			}
 			if supported := supportsRequiredApiLevel(cfg.Metadata); !supported || strictErr != nil {
 				var offlineReason string
@@ -1325,6 +1383,8 @@ func (a *Account) EnableJetStream(limits map[string]JetStreamAccountLimits, tq c
 						acc:           a,
 						srv:           s,
 						cfg:           cfg.ConsumerConfig,
+						direct:        cfg.Direct,
+						sourcing:      cfg.Sourcing,
 						active:        false,
 						stream:        mset.name(),
 						name:          cfg.Name,
@@ -1354,6 +1414,14 @@ func (a *Account) EnableJetStream(limits map[string]JetStreamAccountLimits, tq c
 			obs, err := mset.addConsumerWithAssignment(&cfg.ConsumerConfig, _EMPTY_, nil, true, ActionCreateOrUpdate, false)
 			if err != nil {
 				s.Warnf("    Error adding consumer '%s > %s > %s': %v", a.Name, mset.name(), cfg.Name, err)
+				// The deliver subject will never be valid, so remove the consumer.
+				// Otherwise recreating it would reuse this config.
+				if IsNatsErr(err, JSConsumerInvalidDeliverSubject) {
+					s.Warnf("    Removing consumer '%s > %s > %s' with reserved deliver subject %q", a.Name, mset.name(), cfg.Name, cfg.DeliverSubject)
+					if err := os.RemoveAll(filepath.Join(odir, ofi.Name())); err != nil {
+						s.Warnf("    Error removing consumer '%s > %s > %s': %v", a.Name, mset.name(), cfg.Name, err)
+					}
+				}
 				continue
 			}
 			if isEphemeral {
@@ -1431,17 +1499,13 @@ func (a *Account) EnableJetStream(limits map[string]JetStreamAccountLimits, tq c
 			plaintext = false
 		}
 
-		var cfg FileStreamInfo
-		decoder := json.NewDecoder(bytes.NewReader(buf))
-		decoder.DisallowUnknownFields()
-		strictErr := decoder.Decode(&cfg)
-		if strictErr != nil {
-			cfg = FileStreamInfo{}
-			if err := json.Unmarshal(buf, &cfg); err != nil {
-				s.Warnf("  Error unmarshalling stream metafile %q: %v", metafile, err)
-				return nil
-			}
+		cfg, strictErr, err := decodeConfig[FileStreamInfo](buf)
+		if err != nil {
+			s.Warnf("  Error unmarshalling stream metafile %q: %v", metafile, err)
+			return nil
 		}
+		// An unsupported stream also needs a storage type.
+		fixCfgUnsetStorage(&cfg.StreamConfig)
 		if supported := supportsRequiredApiLevel(cfg.Metadata); !supported || strictErr != nil {
 			var offlineReason string
 			if !supported {
@@ -2048,12 +2112,28 @@ func (a *Account) JetStreamEnabled() bool {
 	return enabled
 }
 
+func (jsa *jsAccount) removeRemoteUsage(rnode string) {
+	jsa.usageMu.Lock()
+	defer jsa.usageMu.Unlock()
+
+	rUsage := jsa.rusage[rnode]
+	if rUsage == nil {
+		return
+	}
+	for tierName, usage := range rUsage.tiers {
+		if total := jsa.usage[tierName]; total != nil {
+			total.total.mem -= usage.mem
+			total.total.store -= usage.store
+		}
+	}
+	jsa.apiTotal -= rUsage.api
+	jsa.apiErrors -= rUsage.err
+	delete(jsa.rusage, rnode)
+}
+
 func (jsa *jsAccount) remoteUpdateUsage(sub *subscription, c *client, _ *Account, subject, _ string, msg []byte) {
 	// jsa.js.srv is immutable and guaranteed to no be nil, so no lock needed.
 	s := jsa.js.srv
-
-	jsa.usageMu.Lock()
-	defer jsa.usageMu.Unlock()
 
 	if len(msg) < minUsageUpdateLen {
 		s.Warnf("Ignoring remote usage update with size too short")
@@ -2067,8 +2147,29 @@ func (jsa *jsAccount) remoteUpdateUsage(sub *subscription, c *client, _ *Account
 		s.Warnf("Received remote usage update with no remote node")
 		return
 	}
+
+	// Capture the meta group before the usage lock so we do not invert lock ordering.
+	meta := jsa.js.getMetaGroup()
+	jsa.usageMu.Lock()
+	defer jsa.usageMu.Unlock()
+
 	rUsage, ok := jsa.rusage[rnode]
 	if !ok {
+		// Once a server has been removed from the meta group, a usage update that
+		// was already in flight must not recreate its remote usage entry. Only do
+		// the membership check for new entries; steady-state updates avoid it.
+		if meta != nil {
+			var current bool
+			for _, peer := range meta.VotingPeerNames() {
+				if peer == rnode {
+					current = true
+					break
+				}
+			}
+			if !current {
+				return
+			}
+		}
 		if jsa.rusage == nil {
 			jsa.rusage = make(map[string]*remoteUsage)
 		}
@@ -2106,7 +2207,7 @@ func (jsa *jsAccount) remoteUpdateUsage(sub *subscription, c *client, _ *Account
 		excessRecordCnt = le.Uint32(msg[minUsageUpdateLen:])
 		length := le.Uint64(msg[minUsageUpdateLen+4:])
 		// Need to protect past this point in case this is wrong.
-		if uint64(len(msg)) < usageMultiTiersLen+length {
+		if length > uint64(len(msg))-usageMultiTiersLen {
 			s.Warnf("Received corrupt remote usage update")
 			return
 		}
@@ -2117,7 +2218,7 @@ func (jsa *jsAccount) remoteUpdateUsage(sub *subscription, c *client, _ *Account
 	for ; excessRecordCnt > 0 && len(msg) >= usageRecordLen; excessRecordCnt-- {
 		memUsed, storeUsed := int64(le.Uint64(msg[0:])), int64(le.Uint64(msg[8:]))
 		length := le.Uint64(msg[16:])
-		if uint64(len(msg)) < usageRecordLen+length {
+		if length > uint64(len(msg))-usageRecordLen {
 			s.Warnf("Received corrupt remote usage update on excess record")
 			return
 		}
@@ -2619,7 +2720,9 @@ func (js *jetStream) sufficientResources(limits map[string]JetStreamAccountLimit
 	if js.memReserved+totalMaxMemory > js.config.MaxMemory {
 		return NewJSMemoryResourcesExceededError()
 	}
-	if js.storeReserved+totalMaxStore > js.config.MaxStore {
+	// A dynamic limit is still provisional until recovery has run.
+	recovering := js.config.maxStorePending
+	if !recovering && js.storeReserved+totalMaxStore > js.config.MaxStore {
 		return NewJSStorageResourcesExceededError()
 	}
 
@@ -2639,7 +2742,7 @@ func (js *jetStream) sufficientResources(limits map[string]JetStreamAccountLimit
 	if memReserved+totalMaxMemory > js.config.MaxMemory {
 		return NewJSMemoryResourcesExceededError()
 	}
-	if storeReserved+totalMaxStore > js.config.MaxStore {
+	if !recovering && storeReserved+totalMaxStore > js.config.MaxStore {
 		return NewJSStorageResourcesExceededError()
 	}
 
@@ -2724,6 +2827,7 @@ func (s *Server) dynJetStreamConfig(storeDir string, maxStore, maxMem int64) *Je
 		jsc.MaxStore = maxStore
 	} else {
 		jsc.MaxStore = diskAvailable(jsc.StoreDir)
+		jsc.maxStorePending = true
 	}
 
 	if maxMem > 0 || (opts.maxMemSet && maxMem == 0) {
@@ -2815,6 +2919,11 @@ func (s *Server) resourcesExceededError(storeType StorageType) {
 	}
 }
 
+// Returns whether a domain name can't be told apart from another JetStream subject.
+func isReservedDomainName(domain string) bool {
+	return domain == "ACK" || domain == "FC" || domain == "SNAPSHOT" || domain == "EVENT"
+}
+
 // For validating options.
 func validateJetStreamOptions(o *Options) error {
 	// in non operator mode, the account names need to be configured
@@ -2857,7 +2966,7 @@ func validateJetStreamOptions(o *Options) error {
 			if d == _EMPTY_ {
 				continue
 			}
-			if sub := fmt.Sprintf(jsDomainAPI, d); !IsValidSubject(sub) {
+			if sub := fmt.Sprintf(jsDomainAPI, d); !IsValidSubject(sub) || isReservedDomainName(d) {
 				return fmt.Errorf("default_js_domain contains account %q with invalid domain name %q", a, d)
 			}
 		}
@@ -2869,6 +2978,9 @@ func validateJetStreamOptions(o *Options) error {
 
 		if !isValidName(o.JetStreamDomain) {
 			return fmt.Errorf("invalid domain name: may not contain ., * or >")
+		}
+		if isReservedDomainName(o.JetStreamDomain) {
+			return fmt.Errorf("invalid domain name: %q is reserved", o.JetStreamDomain)
 		}
 	}
 	// If not clustered no checks needed past here.
@@ -2903,6 +3015,15 @@ func fixCfgMirrorWithDedupWindow(cfg *StreamConfig) {
 	}
 	if cfg.Duplicates != 0 {
 		cfg.Duplicates = 0
+	}
+}
+
+// fixCfgUnsetStorage defaults an unset storage type to file storage, like checkStreamCfg does.
+// Decoding leaves an unknown storage type of an unsupported stream unset.
+// The config can't be marshaled without a storage type.
+func fixCfgUnsetStorage(cfg *StreamConfig) {
+	if cfg != nil && cfg.Storage == 0 {
+		cfg.Storage = FileStorage
 	}
 }
 

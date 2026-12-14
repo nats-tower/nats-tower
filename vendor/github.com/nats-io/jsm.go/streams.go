@@ -778,6 +778,26 @@ func (s *Stream) Delete() error {
 	return nil
 }
 
+// CancelMove cancels an in-progress move
+func (s *Stream) CancelMove() (*api.JSApiStreamCancelMoveResponse, error) {
+	var resp api.JSApiStreamCancelMoveResponse
+	err := s.mgr.jsonRequest(fmt.Sprintf(api.JSApiStreamCancelMoveT, s.Name()), nil, &resp)
+	if err != nil {
+		return nil, err
+	}
+
+	if resp.IsError() {
+		return nil, resp.Error
+	}
+
+	s.Lock()
+	s.cfg = &resp.Config
+	s.lastInfo = resp.StreamInfo
+	s.Unlock()
+
+	return &resp, nil
+}
+
 // Seal updates a stream so that messages can not be added or removed using the API and limits will not be processed - messages will never age out.
 // A sealed stream can not be unsealed.
 func (s *Stream) Seal() error {
@@ -886,6 +906,21 @@ func (s *Stream) RemoveRAFTPeer(peer string) error {
 
 	if !resp.Success {
 		return fmt.Errorf("unknown error while removing peer %q", peer)
+	}
+
+	return nil
+}
+
+// EvacuatePeer removes this stream from the mentioned server, another will be selected if possible
+func (s *Stream) EvacuatePeer(peer string) error {
+	var resp api.JSApiStreamEvacuatePeerResponse
+	err := s.mgr.jsonRequest(fmt.Sprintf(api.JSApiStreamEvacuatePeerT, s.Name()), api.JSApiStreamEvacuatePeerRequest{Peer: peer}, &resp)
+	if err != nil {
+		return err
+	}
+
+	if !resp.Success {
+		return fmt.Errorf("unknown error while evacuating peer %q", peer)
 	}
 
 	return nil
@@ -1083,7 +1118,7 @@ func (s *Stream) DetectGaps(ctx context.Context, progress func(seq uint64, pendi
 		return nil
 	}
 
-	sub, err := nc.ChanSubscribe(nc.NewRespInbox(), msgs)
+	sub, err := nc.ChanSubscribe(nc.NewInbox(), msgs)
 	if err != nil {
 		return err
 	}

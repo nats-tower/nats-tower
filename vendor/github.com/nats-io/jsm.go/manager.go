@@ -25,6 +25,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nats-io/jsm.go/registry/validator"
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 
@@ -35,7 +36,7 @@ type Manager struct {
 	nc          *nats.Conn
 	timeout     time.Duration
 	trace       bool
-	validator   api.StructValidator
+	validator   validator.StructValidator
 	apiPrefix   string
 	eventPrefix string
 	domain      string
@@ -260,6 +261,26 @@ func (m *Manager) StreamNames(filter *StreamNamesFilter) (names []string, err er
 	sort.Strings(names)
 
 	return names, nil
+}
+
+// CancelStreamMove cancels an in-progress stream move
+func (m *Manager) CancelStreamMove(stream string) (*api.JSApiStreamCancelMoveResponse, error) {
+	if !IsValidName(stream) {
+		return nil, fmt.Errorf("%q is not a valid stream name", stream)
+	}
+
+	var resp api.JSApiStreamCancelMoveResponse
+
+	err := m.jsonRequest(fmt.Sprintf(api.JSApiStreamCancelMoveT, stream), nil, &resp)
+	if err != nil {
+		return nil, err
+	}
+
+	if resp.IsError() {
+		return nil, resp.Error
+	}
+
+	return &resp, nil
 }
 
 // DeleteStreamMessage deletes a specific message from the Stream without erasing the data, see DeleteMessage() for a safe delete
@@ -675,6 +696,62 @@ func (m *Manager) MetaPeerRemove(name string, id string) error {
 
 	if !resp.Success {
 		return fmt.Errorf("unknown error while removing the peer")
+	}
+
+	return nil
+}
+
+// MetaEvacuatePeer moves all JetStream assets from the server to other servers
+func (m *Manager) MetaEvacuatePeer(name string, id string) error {
+	var resp api.JSApiMetaServerEvacuateResponse
+	err := m.jsonRequest(api.JSApiEvacuateServer, api.JSApiMetaServerEvacuateRequest{Server: name, Peer: id}, &resp)
+	if err != nil {
+		return err
+	}
+
+	if !resp.Success {
+		return fmt.Errorf("unknown error while evacuating the peer")
+	}
+
+	return nil
+}
+
+// EvacuateStream moves a stream and its consumers off the peer, another peer will be selected if possible
+func (m *Manager) EvacuateStream(stream string, peer string) error {
+	if !IsValidName(stream) {
+		return fmt.Errorf("%q is not a valid stream name", stream)
+	}
+
+	var resp api.JSApiStreamEvacuatePeerResponse
+	err := m.jsonRequest(fmt.Sprintf(api.JSApiStreamEvacuatePeerT, stream), api.JSApiStreamEvacuatePeerRequest{Peer: peer}, &resp)
+	if err != nil {
+		return err
+	}
+
+	if !resp.Success {
+		return fmt.Errorf("unknown error while evacuating peer %q", peer)
+	}
+
+	return nil
+}
+
+// EvacuateConsumer moves a consumer off the peer, another peer the stream is already on will be selected if possible
+func (m *Manager) EvacuateConsumer(stream string, consumer string, peer string) error {
+	if !IsValidName(stream) {
+		return fmt.Errorf("%q is not a valid stream name", stream)
+	}
+	if !IsValidName(consumer) {
+		return fmt.Errorf("%q is not a valid consumer name", consumer)
+	}
+
+	var resp api.JSApiConsumerEvacuatePeerResponse
+	err := m.jsonRequest(fmt.Sprintf(api.JSApiConsumerEvacuatePeerT, stream, consumer), api.JSApiConsumerEvacuatePeerRequest{Peer: peer}, &resp)
+	if err != nil {
+		return err
+	}
+
+	if !resp.Success {
+		return fmt.Errorf("unknown error while evacuating peer %q", peer)
 	}
 
 	return nil

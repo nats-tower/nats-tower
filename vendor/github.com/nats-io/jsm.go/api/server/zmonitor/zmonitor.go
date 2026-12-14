@@ -14,6 +14,8 @@
 package zmonitor
 
 import (
+	"encoding/json"
+	"fmt"
 	"time"
 )
 
@@ -170,6 +172,8 @@ type MetaClusterInfoV1 struct {
 	Peer            string               `json:"peer,omitempty"`     // Peer is unique ID of the leader
 	Replicas        []*PeerInfoV1        `json:"replicas,omitempty"` // Replicas is a list of known peers
 	Size            int                  `json:"cluster_size"`       // Size is the known size of the cluster
+	QuorumNeeded    int                  `json:"quorum_needed"`      // QuorumNeeded is this server's current effective quorum size
+	Rescue          bool                 `json:"rescue,omitempty"`   // Rescue indicates the quorum is unsafely lowered by an active rescue
 	Pending         int                  `json:"pending"`            // Pending is how many RAFT messages are not yet processed
 	PendingRequests int                  `json:"pending_requests"`   // PendingRequests is how many CRUD operations are queued for processing
 	PendingInfos    int                  `json:"pending_infos"`      // PendingInfos is how many info operations are queued for processing
@@ -182,9 +186,10 @@ type PeerInfoV1 struct {
 	Name    string        `json:"name"`              // Name is the unique name for the peer
 	Current bool          `json:"current"`           // Current indicates if it was seen recently and fully caught up
 	Offline bool          `json:"offline,omitempty"` // Offline indicates if it has not been seen recently
-	Active  time.Duration `json:"active"`            // Active is the timestamp it was last active
+	Active  time.Duration `json:"active"`            // Active is the nanoseconds since this peer was last seen
 	Lag     uint64        `json:"lag,omitempty"`     // Lag is how many operations behind it is
 	Peer    string        `json:"peer"`              // Peer is the unique ID for the peer
+	Pending bool          `json:"pending,omitempty"` // Pending indicates the peer is part of the assignment, but is not a peer of the Raft group yet or is being removed
 }
 
 // SlowConsumersStatsV1 contains information about the slow consumers from different type of connections.
@@ -201,6 +206,14 @@ type StaleConnectionStatsV1 struct {
 	Routes   uint64 `json:"routes"`   // Routes is how many Routes were slow consumers
 	Gateways uint64 `json:"gateways"` // Gateways is how many Gateways were slow consumers
 	Leafs    uint64 `json:"leafs"`    // Leafs is how many Leafnodes were slow consumers
+}
+
+// DiskIOWaitStatsV1 contains information about disk I/O semaphore contention.
+type DiskIOWaitStatsV1 struct {
+	Waiters     int64  `json:"waiters"`       // Waiters is the number of goroutines waiting on the dios
+	Waits       uint64 `json:"waits"`         // Waits is the number of dios acquires that had to wait
+	WaitTime    uint64 `json:"wait_time"`     // WaitTime is the cumulative time spent waiting for dios
+	MaxWaitTime uint64 `json:"max_wait_time"` // MaxWaitTime is the longest observed wait
 }
 
 // ProxiesOptsVarzV1 contains network proxies information
@@ -244,4 +257,88 @@ type JetStreamAPIStatsV1 struct {
 	Total    uint64 `json:"total"`              // Total is the total API requests received since start
 	Errors   uint64 `json:"errors"`             // Errors is the total API requests that resulted in error responses
 	Inflight uint64 `json:"inflight,omitempty"` // Inflight are the number of API requests currently being served
+}
+
+// HealthzOptionsV1 are the options for a health check
+type HealthzOptionsV1 struct {
+	JSEnabledOnly        bool   `json:"js-enabled-only,omitempty"`
+	JSServerOnly         bool   `json:"js-server-only,omitempty"` // JSServerOnly skips the stream and consumer checks
+	JSMetaOnly           bool   `json:"js-meta-only,omitempty"`
+	LeafRemotesConnected bool   `json:"leaf-remotes-connected,omitempty"`
+	Account              string `json:"account,omitempty"`
+	Stream               string `json:"stream,omitempty"`
+	Consumer             string `json:"consumer,omitempty"`
+	Details              bool   `json:"details,omitempty"` // Details reports every problem found rather than the first
+}
+
+// HealthStatusV1 is the result of a health check
+type HealthStatusV1 struct {
+	Status     string           `json:"status"`
+	StatusCode int              `json:"status_code,omitempty"`
+	Error      string           `json:"error,omitempty"`  // Error is the first problem found when details were not requested
+	Errors     []HealthzErrorV1 `json:"errors,omitempty"` // Errors are all the problems found when details were requested
+}
+
+// HealthzErrorV1 is a single problem found by a health check
+type HealthzErrorV1 struct {
+	Type     HealthZErrorTypeV1 `json:"type"`
+	Account  string             `json:"account,omitempty"`
+	Stream   string             `json:"stream,omitempty"`
+	Consumer string             `json:"consumer,omitempty"`
+	Error    string             `json:"error,omitempty"`
+}
+
+// HealthZErrorTypeV1 is the area a health check problem was found in
+type HealthZErrorTypeV1 int
+
+const (
+	HealthzErrorConnV1 HealthZErrorTypeV1 = iota
+	HealthzErrorBadRequestV1
+	HealthzErrorJetStreamV1
+	HealthzErrorAccountV1
+	HealthzErrorStreamV1
+	HealthzErrorConsumerV1
+)
+
+func (t HealthZErrorTypeV1) String() string {
+	switch t {
+	case HealthzErrorConnV1:
+		return "CONNECTION"
+	case HealthzErrorBadRequestV1:
+		return "BAD_REQUEST"
+	case HealthzErrorJetStreamV1:
+		return "JETSTREAM"
+	case HealthzErrorAccountV1:
+		return "ACCOUNT"
+	case HealthzErrorStreamV1:
+		return "STREAM"
+	case HealthzErrorConsumerV1:
+		return "CONSUMER"
+	default:
+		return "unknown"
+	}
+}
+
+func (t HealthZErrorTypeV1) MarshalJSON() ([]byte, error) {
+	return json.Marshal(t.String())
+}
+
+func (t *HealthZErrorTypeV1) UnmarshalJSON(data []byte) error {
+	switch string(data) {
+	case `"CONNECTION"`:
+		*t = HealthzErrorConnV1
+	case `"BAD_REQUEST"`:
+		*t = HealthzErrorBadRequestV1
+	case `"JETSTREAM"`:
+		*t = HealthzErrorJetStreamV1
+	case `"ACCOUNT"`:
+		*t = HealthzErrorAccountV1
+	case `"STREAM"`:
+		*t = HealthzErrorStreamV1
+	case `"CONSUMER"`:
+		*t = HealthzErrorConsumerV1
+	default:
+		return fmt.Errorf("unknown healthz error type %q", data)
+	}
+	return nil
 }
