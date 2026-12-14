@@ -1,4 +1,4 @@
-// Copyright 2022-2023 The NATS Authors
+// Copyright 2022-2026 The NATS Authors
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"regexp"
 	"strings"
 	"sync"
@@ -194,10 +195,13 @@ type (
 		// used to calculate additional service stats.
 		StatsHandler StatsHandler
 
-		// DoneHandler is invoked when all service subscription are stopped.
+		// DoneHandler is invoked when the service stops, either after Stop or
+		// when the connection is closed.
 		DoneHandler DoneHandler
 
-		// ErrorHandler is invoked on any nats-related service error.
+		// ErrorHandler is invoked on any nats-related service error, including
+		// async errors on the service's subscriptions, such as a slow consumer.
+		// The service keeps running; call Stop from the handler to stop it.
 		ErrorHandler ErrHandler
 	}
 
@@ -234,26 +238,21 @@ type (
 		// Config contains a configuration of the service
 		Config
 
-		m            sync.Mutex
-		id           string
-		endpoints    []*Endpoint
-		verbSubs     map[string]*nats.Subscription
-		started      time.Time
-		nc           *nats.Conn
-		natsHandlers handlers
-		stopped      bool
+		m         sync.Mutex
+		id        string
+		endpoints []*Endpoint
+		verbSubs  map[string]*nats.Subscription
+		started   time.Time
+		nc        *nats.Conn
+		stopped   bool
 
 		asyncDispatcher asyncCallbacksHandler
 	}
 
-	handlers struct {
-		closed   nats.ConnHandler
-		asyncErr nats.ErrHandler
-	}
-
 	asyncCallbacksHandler struct {
-		cbQueue chan func()
-		closed  bool
+		cbQueue   chan func()
+		done      chan struct{}
+		closeOnce sync.Once
 	}
 )
 
@@ -322,11 +321,16 @@ func (s Verb) String() string {
 // A service name, version and Endpoint configuration are required to add a service.
 // AddService returns a [Service] interface, allowing service management.
 // Each service is assigned a unique ID.
+// A service stops when its connection is closed and reports async errors on
+// its subscriptions to Config.ErrorHandler. Set the connection's closed and
+// error handlers before adding a service; handlers set afterwards replace the
+// ones the service relies on.
 func AddService(nc *nats.Conn, config Config) (Service, error) {
 	if err := config.valid(); err != nil {
 		return nil, err
 	}
 
+	config.Metadata = maps.Clone(config.Metadata)
 	if config.Metadata == nil {
 		config.Metadata = map[string]string{}
 	}
@@ -338,16 +342,14 @@ func AddService(nc *nats.Conn, config Config) (Service, error) {
 		id:     id,
 		asyncDispatcher: asyncCallbacksHandler{
 			cbQueue: make(chan func(), 100),
+			done:    make(chan struct{}),
 		},
 		verbSubs:  make(map[string]*nats.Subscription),
 		endpoints: make([]*Endpoint, 0),
 	}
 
-	// Add connection event (closed, error) wrapper handlers. If the service has
-	// custom callbacks, the events are queued and invoked by the same
-	// goroutine, starting now.
 	go svc.asyncDispatcher.run()
-	svc.wrapConnectionEventCallbacks()
+	registerService(svc)
 
 	if config.Endpoint != nil {
 		opts := []EndpointOpt{WithEndpointSubject(config.Endpoint.Subject)}
@@ -360,6 +362,7 @@ func AddService(nc *nats.Conn, config Config) (Service, error) {
 			opts = append(opts, WithEndpointQueueGroup(config.QueueGroup))
 		}
 		if err := svc.AddEndpoint("default", config.Endpoint.Handler, opts...); err != nil {
+			unregisterService(svc)
 			svc.asyncDispatcher.close()
 			return nil, err
 		}
@@ -391,6 +394,7 @@ func AddService(nc *nats.Conn, config Config) (Service, error) {
 	} {
 		handler := handleVerb(verb, source)
 		if err := svc.addVerbHandlers(nc, verb, handler); err != nil {
+			unregisterService(svc)
 			svc.asyncDispatcher.close()
 			return nil, err
 		}
@@ -497,28 +501,42 @@ func (s *service) AddGroup(name string, opts ...GroupOpt) Group {
 	}
 }
 
-// dispatch is responsible for calling any async callbacks
+// run invokes queued callbacks until close is called, then invokes the ones
+// still queued and returns.
 func (ac *asyncCallbacksHandler) run() {
 	for {
-		f, ok := <-ac.cbQueue
-		if !ok || f == nil {
-			return
+		select {
+		case f := <-ac.cbQueue:
+			f()
+		case <-ac.done:
+			for {
+				select {
+				case f := <-ac.cbQueue:
+					f()
+				default:
+					return
+				}
+			}
 		}
-		f()
 	}
 }
 
-// dispatch is responsible for calling any async callbacks
+// push queues f to be invoked by run. Callbacks pushed after close may be
+// dropped.
 func (ac *asyncCallbacksHandler) push(f func()) {
-	ac.cbQueue <- f
+	select {
+	case <-ac.done:
+		return
+	default:
+	}
+	select {
+	case <-ac.done:
+	case ac.cbQueue <- f:
+	}
 }
 
 func (ac *asyncCallbacksHandler) close() {
-	if ac.closed {
-		return
-	}
-	close(ac.cbQueue)
-	ac.closed = true
+	ac.closeOnce.Do(func() { close(ac.done) })
 }
 
 func (c *Config) valid() error {
@@ -535,118 +553,43 @@ func (c *Config) valid() error {
 	return nil
 }
 
-func (s *service) wrapConnectionEventCallbacks() {
-	s.m.Lock()
-	defer s.m.Unlock()
-	s.natsHandlers.closed = s.nc.ClosedHandler()
-	if s.natsHandlers.closed != nil {
-		s.nc.SetClosedHandler(func(c *nats.Conn) {
-			s.Stop()
-			s.natsHandlers.closed(c)
-		})
-	} else {
-		s.nc.SetClosedHandler(func(c *nats.Conn) {
-			s.Stop()
-		})
-	}
-
-	s.natsHandlers.asyncErr = s.nc.ErrorHandler()
-	if s.natsHandlers.asyncErr != nil {
-		s.nc.SetErrorHandler(func(c *nats.Conn, sub *nats.Subscription, err error) {
-			if sub == nil {
-				s.natsHandlers.asyncErr(c, sub, err)
-				return
-			}
-			endpoint, match := s.matchSubscriptionSubject(sub.Subject)
-			if !match {
-				s.natsHandlers.asyncErr(c, sub, err)
-				return
-			}
-			if s.Config.ErrorHandler != nil {
-				s.Config.ErrorHandler(s, &NATSError{
-					Subject:     sub.Subject,
-					Description: err.Error(),
-					err:         err,
-				})
-			}
-			s.m.Lock()
-			if endpoint != nil {
-				endpoint.stats.NumErrors++
-				endpoint.stats.LastError = err.Error()
-			}
-			s.m.Unlock()
-			if stopErr := s.Stop(); stopErr != nil {
-				s.natsHandlers.asyncErr(c, sub, errors.Join(err, fmt.Errorf("stopping service: %w", stopErr)))
-			} else {
-				s.natsHandlers.asyncErr(c, sub, err)
-			}
-		})
-	} else {
-		s.nc.SetErrorHandler(func(c *nats.Conn, sub *nats.Subscription, err error) {
-			if sub == nil {
-				return
-			}
-			endpoint, match := s.matchSubscriptionSubject(sub.Subject)
-			if !match {
-				return
-			}
-			if s.Config.ErrorHandler != nil {
-				s.Config.ErrorHandler(s, &NATSError{
-					Subject:     sub.Subject,
-					Description: err.Error(),
-					err:         err,
-				})
-			}
-			s.m.Lock()
-			if endpoint != nil {
-				endpoint.stats.NumErrors++
-				endpoint.stats.LastError = err.Error()
-			}
-			s.m.Unlock()
-			s.Stop()
-		})
-	}
-}
-
-func unwrapConnectionEventCallbacks(nc *nats.Conn, handlers handlers) {
-	if nc.IsClosed() {
+// handleAsyncErr reports an async error on one of the service's own
+// subscriptions to the endpoint stats and the ErrorHandler.
+func (s *service) handleAsyncErr(sub *nats.Subscription, err error) {
+	if sub == nil {
 		return
 	}
-	nc.SetClosedHandler(handlers.closed)
-	nc.SetErrorHandler(handlers.asyncErr)
+	s.m.Lock()
+	endpoint, owned := s.subscriptionOwner(sub)
+	if endpoint != nil {
+		endpoint.stats.NumErrors++
+		endpoint.stats.LastError = err.Error()
+	}
+	s.m.Unlock()
+	if owned && s.Config.ErrorHandler != nil {
+		s.Config.ErrorHandler(s, &NATSError{
+			Subject:     sub.Subject,
+			Description: err.Error(),
+			err:         err,
+		})
+	}
 }
 
-func (s *service) matchSubscriptionSubject(subj string) (*Endpoint, bool) {
-	s.m.Lock()
-	defer s.m.Unlock()
-	for _, verbSub := range s.verbSubs {
-		if verbSub.Subject == subj {
-			return nil, true
-		}
-	}
+// subscriptionOwner reports whether sub is one of the service's
+// subscriptions and, for an endpoint subscription, returns the endpoint.
+// Lock must be held.
+func (s *service) subscriptionOwner(sub *nats.Subscription) (*Endpoint, bool) {
 	for _, e := range s.endpoints {
-		if matchEndpointSubject(e.Subject, subj) {
+		if e.subscription == sub {
 			return e, true
 		}
 	}
+	for _, verbSub := range s.verbSubs {
+		if verbSub == sub {
+			return nil, true
+		}
+	}
 	return nil, false
-}
-
-func matchEndpointSubject(endpointSubject, literalSubject string) bool {
-	subjectTokens := strings.Split(literalSubject, ".")
-	endpointTokens := strings.Split(endpointSubject, ".")
-	if len(endpointTokens) > len(subjectTokens) {
-		return false
-	}
-	for i, et := range endpointTokens {
-		if i == len(endpointTokens)-1 && et == ">" {
-			return true
-		}
-		if et != subjectTokens[i] && et != "*" {
-			return false
-		}
-	}
-	return true
 }
 
 // addVerbHandlers generates control handlers for a specific verb.
@@ -675,7 +618,7 @@ func (s *service) addInternalHandler(nc *nats.Conn, verb Verb, kind, id, name st
 		return err
 	}
 
-	s.verbSubs[name], err = nc.Subscribe(subj, func(msg *nats.Msg) {
+	sub, err := nc.Subscribe(subj, func(msg *nats.Msg) {
 		handler(&request{msg: msg})
 	})
 	if err != nil {
@@ -684,6 +627,9 @@ func (s *service) addInternalHandler(nc *nats.Conn, verb Verb, kind, id, name st
 		}
 		return err
 	}
+	s.m.Lock()
+	s.verbSubs[name] = sub
+	s.m.Unlock()
 	return nil
 }
 
@@ -733,7 +679,7 @@ func (s *service) Stop() error {
 	for _, key := range keys {
 		delete(s.verbSubs, key)
 	}
-	unwrapConnectionEventCallbacks(s.nc, s.natsHandlers)
+	unregisterService(s)
 	s.stopped = true
 	if s.DoneHandler != nil {
 		s.asyncDispatcher.push(func() { s.DoneHandler(s) })
@@ -747,7 +693,7 @@ func (s *service) serviceIdentity() ServiceIdentity {
 		Name:     s.Config.Name,
 		ID:       s.id,
 		Version:  s.Config.Version,
-		Metadata: s.Config.Metadata,
+		Metadata: maps.Clone(s.Config.Metadata),
 	}
 }
 
@@ -762,7 +708,7 @@ func (s *service) Info() Info {
 			Name:       e.Name,
 			Subject:    e.Subject,
 			QueueGroup: e.QueueGroup,
-			Metadata:   e.Metadata,
+			Metadata:   maps.Clone(e.Metadata),
 		})
 	}
 
@@ -923,8 +869,9 @@ func (e *Endpoint) stop() error {
 
 func (e *Endpoint) reset() {
 	e.stats = EndpointStats{
-		Name:    e.stats.Name,
-		Subject: e.stats.Subject,
+		Name:       e.stats.Name,
+		Subject:    e.stats.Subject,
+		QueueGroup: e.stats.QueueGroup,
 	}
 }
 
@@ -960,7 +907,20 @@ func WithEndpointSubject(subject string) EndpointOpt {
 
 func WithEndpointMetadata(metadata map[string]string) EndpointOpt {
 	return func(e *endpointOpts) error {
-		e.metadata = metadata
+		e.metadata = maps.Clone(metadata)
+		return nil
+	}
+}
+
+// WithEndpointMetadataKey adds a key-value pair to the endpoints's metadata.
+// Prefer using WithEndpointMetadata when you have all the key-value pairs you
+// want to add at once or when you want to replace any existing metadata.
+func WithEndpointMetadataKey(key, value string) EndpointOpt {
+	return func(e *endpointOpts) error {
+		if e.metadata == nil {
+			e.metadata = map[string]string{}
+		}
+		e.metadata[key] = value
 		return nil
 	}
 }
@@ -980,8 +940,8 @@ func WithEndpointQueueGroupDisabled() EndpointOpt {
 }
 
 // WithEndpointPendingLimits sets the pending limits for the endpoint's
-// subscription. These limits how many messages and/or bytes can be buffered in
-// memory before the subscription is terminated with nats.ErrSlowConsumer.
+// subscription. Messages over a limit are dropped and nats.ErrSlowConsumer is
+// reported to the ErrorHandler and the endpoint stats.
 // Either limit can be set to -1 to indicate no limit.
 func WithEndpointPendingLimits(msgLimit, bytesLimit int) EndpointOpt {
 	return func(e *endpointOpts) error {
