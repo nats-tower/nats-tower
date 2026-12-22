@@ -108,6 +108,9 @@ func (m *Manager) createConsumer(req api.JSApiConsumerCreateRequest) (info *api.
 		return nil, fmt.Errorf("%q is not a valid consumer name", req.Config.Name)
 	}
 
+	req.Config.Direct = false
+	req.Config.Sourcing = false
+
 	var subj string
 	if req.Config.FilterSubject == "" {
 		subj = fmt.Sprintf(api.JSApiConsumerCreateWithNameT, req.Stream, req.Config.Name)
@@ -853,6 +856,21 @@ func (m *Manager) NextMsgContext(ctx context.Context, stream string, consumer st
 	}
 
 	return m.requestWithContext(ctx, s, []byte(strconv.Itoa(1)), nil)
+}
+
+// EvacuatePeer removes this stream from the mentioned server, another will be selected if possible
+func (c *Consumer) EvacuatePeer(peer string) error {
+	var resp api.JSApiConsumerEvacuatePeerResponse
+	err := c.mgr.jsonRequest(fmt.Sprintf(api.JSApiConsumerEvacuatePeerT, c.stream, c.name), api.JSApiConsumerEvacuatePeerRequest{Peer: peer}, &resp)
+	if err != nil {
+		return err
+	}
+
+	if !resp.Success {
+		return fmt.Errorf("unknown error while evacuating peer %q", peer)
+	}
+
+	return nil
 }
 
 // NextMsgRequest creates a request for a batch of messages, data or control flow messages will be sent to inbox

@@ -72,6 +72,15 @@ const (
 	JSDirectMsgGet                  = "$JS.API.DIRECT.GET.*"
 	JSDirectMsgGetPrefix            = "$JS.API.DIRECT.GET"
 	JSDirectMsgGetT                 = "$JS.API.DIRECT.GET.%s"
+	JSDirectGetLastBySubject        = "$JS.API.DIRECT.GET.*.>"
+	JSDirectGetLastBySubjectT       = "$JS.API.DIRECT.GET.%s.%s"
+	// JSApiStreamEvacuatePeer is the endpoint to evacuate a peer from a clustered stream and its consumers.
+	JSApiStreamEvacuatePeer       = "$JS.API.STREAM.PEER.EVACUATE.*"
+	JSApiStreamEvacuatePeerT      = "$JS.API.STREAM.PEER.EVACUATE.%s"
+	JSApiStreamEvacuatePeerPrefix = "$JS.API.STREAM.PEER.EVACUATE"
+	JSApiStreamCancelMove         = "$JS.API.STREAM.CANCEL_MOVE.*"
+	JSApiStreamCancelMoveT        = "$JS.API.STREAM.CANCEL_MOVE.%s"
+	JSApiStreamCancelMovePrefix   = "$JS.API.STREAM.CANCEL_MOVE"
 
 	StreamDefaultReplicas = 1
 	StreamMaxReplicas     = 5
@@ -99,7 +108,14 @@ type PubAck struct {
 	Duplicate bool   `json:"duplicate,omitempty"`
 	Value     string `json:"val,omitempty"`
 	BatchId   string `json:"batch,omitempty"`
-	BatchSize int    `json:"count,omitempty"`
+	BatchSize uint64 `json:"count,omitempty"`
+}
+
+// JSApiStreamCancelMoveResponse is the response to a cancel move request.
+// io.nats.jetstream.api.v1.stream_cancel_move_response
+type JSApiStreamCancelMoveResponse struct {
+	JSApiResponse
+	*StreamInfo
 }
 
 // io.nats.jetstream.api.v1.stream_info_request
@@ -171,6 +187,8 @@ type JSApiMsgDeleteResponse struct {
 type JSApiStreamCreateResponse struct {
 	JSApiResponse
 	*StreamInfo
+	// DidCreate indicates if the stream was actually created rather than an existing matching stream found
+	DidCreate bool `json:"did_create,omitempty"`
 }
 
 // io.nats.jetstream.api.v1.stream_info_response
@@ -197,6 +215,19 @@ type JSApiStreamPurgeResponse struct {
 	JSApiResponse
 	Success bool   `json:"success,omitempty"`
 	Purged  uint64 `json:"purged"`
+}
+
+// JSApiStreamEvacuatePeerRequest is the required evacuate peer request.
+type JSApiStreamEvacuatePeerRequest struct {
+	// Server name or peer ID of the peer to be evacuated.
+	Peer string `json:"peer"`
+}
+
+// JSApiStreamEvacuatePeerResponse is the response to an evacuate peer request.
+// io.nats.jetstream.api.v1.stream_evacuate_peer_response
+type JSApiStreamEvacuatePeerResponse struct {
+	JSApiResponse
+	Success bool `json:"success,omitempty"`
 }
 
 // JSApiStreamPurgeRequest is optional request information to the purge API.
@@ -240,6 +271,8 @@ type JSApiMsgGetRequest struct {
 	UpToSeq uint64 `json:"up_to_seq,omitempty"`
 	// Only return messages up to this time.
 	UpToTime *time.Time `json:"up_to_time,omitempty"`
+	// Only return the message payload, excluding headers if present.
+	NoHeaders bool `json:"no_hdr,omitempty"`
 }
 
 // io.nats.jetstream.api.v1.stream_snapshot_response
@@ -765,7 +798,7 @@ type StreamSource struct {
 
 // StreamConsumerSource dictates a durable consumer with a specific name is used for sourcing.
 type StreamConsumerSource struct {
-	Name           string `json:"name,omitempty" yaml:"name"`
+	Name           string `json:"name" yaml:"name"`
 	DeliverSubject string `json:"deliver_subject" yaml:"deliver_subject"`
 }
 

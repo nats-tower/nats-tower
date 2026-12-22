@@ -2,6 +2,13 @@
 > For the most recent versions, please refer to [CHANGELOG.md](./CHANGELOG.md)
 ---
 
+## v0.22.62
+
+- (_Backported from v0.43.2_) ⚠️ Fixed security issue related to improper files handling ([#8384](https://ganigeorgiev.com/pocketbase/discussions/8384)).
+
+- Bumped `golang.org/x/*` dependencies.
+
+
 ## v0.22.61
 
 - (_Backported from v0.43.1_) - Bumped `golang.org/x/*` dependencies and use Go 1.27.5 to generate the prebuilt binaries since it has some [minor security fixes](https://groups.google.com/g/golang-announce/c/m-SiZ8ZdQyI/m/aUSQXs10AQA) _(mostly resource exhaustion related)_.
