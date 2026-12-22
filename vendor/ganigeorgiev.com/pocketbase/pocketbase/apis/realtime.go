@@ -869,7 +869,7 @@ func realtimeCanAccessRecord(
 		From(record.Collection().Name).
 		AndWhere(dbx.HashExp{record.Collection().Name + ".id": record.Id})
 
-	resolver := core.NewRecordFieldResolver(app, record.Collection(), requestInfo, false)
+	resolver := core.NewRecordFieldResolver(app, record.Collection(), requestInfo, requestInfo.HasSuperuserAuth())
 	expr, err := search.FilterData(filter).BuildExpr(resolver)
 	if err != nil {
 		return false

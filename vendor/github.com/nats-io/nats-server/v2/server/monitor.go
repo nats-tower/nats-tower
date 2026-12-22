@@ -21,6 +21,7 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"expvar"
 	"fmt"
 	"maps"
@@ -276,6 +277,8 @@ func (s *Server) Connz(opts *ConnzOptions) (*Connz, error) {
 
 	// Open clients
 	var openClients []*client
+	// Selected client
+	var cidClient *client
 	// Hold for closed clients if requested.
 	var closedClients []*closedClient
 
@@ -297,7 +300,7 @@ func (s *Server) Connz(opts *ConnzOptions) (*Connz, error) {
 		a.mu.RUnlock()
 	}
 
-	// Walk the open client list with server lock held.
+	// Snapshot server connection state.
 	s.mu.RLock()
 	// Default to all client unless filled in above.
 	if clist == nil {
@@ -308,6 +311,11 @@ func (s *Server) Connz(opts *ConnzOptions) (*Connz, error) {
 
 	// copy the server id for monitoring
 	c.ID = s.info.ID
+	// select client by CID
+	if cid > 0 {
+		cidClient = clist[cid]
+	}
+	s.mu.RUnlock()
 
 	// Number of total clients. The resulting ConnInfo array
 	// may be smaller if pagination is used.
@@ -364,9 +372,17 @@ func (s *Server) Connz(opts *ConnzOptions) (*Connz, error) {
 		// Let's first check if user also selects on ConnOpen or ConnAll
 		// and look for opened connections.
 		if state == ConnOpen || state == ConnAll {
-			if client := s.clients[cid]; client != nil {
-				openClients = append(openClients, client)
-				closedClients = nil
+			if cidClient != nil {
+				// The account filter was already applied by scoping clist,
+				// but user and MQTT client ID filters still need to be applied.
+				cidClient.mu.RLock()
+				cAuthUser := cidClient.getRawAuthUser()
+				cMQTTID := cidClient.getMQTTClientID()
+				cidClient.mu.RUnlock()
+				if (user == _EMPTY_ || cAuthUser == user) && (mqttCID == _EMPTY_ || cMQTTID == mqttCID) {
+					openClients = append(openClients, cidClient)
+					closedClients = nil
+				}
 			}
 		}
 		// If we did not find, and the user selected for ConnClosed or ConnAll,
@@ -385,23 +401,32 @@ func (s *Server) Connz(opts *ConnzOptions) (*Connz, error) {
 		// Gather all open clients.
 		if state == ConnOpen || state == ConnAll {
 			for _, client := range clist {
+				// Snapshot each under the client lock.
+				client.mu.RLock()
+				var cAccName string
+				if client.acc != nil {
+					cAccName = client.acc.Name
+				}
+				cAuthUser := client.getRawAuthUser()
+				cMQTTID := client.getMQTTClientID()
+				client.mu.RUnlock()
+
 				// If we have an account specified we need to filter.
-				if acc != _EMPTY_ && (client.acc == nil || client.acc.Name != acc) {
+				if acc != _EMPTY_ && cAccName != acc {
 					continue
 				}
 				// Do user filtering second
-				if user != _EMPTY_ && client.getRawAuthUserLock() != user {
+				if user != _EMPTY_ && cAuthUser != user {
 					continue
 				}
 				// Do mqtt client ID filtering next
-				if mqttCID != _EMPTY_ && client.getMQTTClientID() != mqttCID {
+				if mqttCID != _EMPTY_ && cMQTTID != mqttCID {
 					continue
 				}
 				openClients = append(openClients, client)
 			}
 		}
 	}
-	s.mu.RUnlock()
 
 	// Filter by subject now if needed. We do this outside of server lock.
 	if filter != _EMPTY_ {
@@ -421,6 +446,7 @@ func (s *Server) Connz(opts *ConnzOptions) (*Connz, error) {
 
 	// Just return with empty array if nothing here.
 	if len(openClients) == 0 && len(closedClients) == 0 {
+		c.Total = 0
 		c.Conns = ConnInfos{}
 		return c, nil
 	}
@@ -458,7 +484,7 @@ func (s *Server) Connz(opts *ConnzOptions) (*Connz, error) {
 	}
 	// Closed Clients
 	var needCopy bool
-	if subs || auth {
+	if subs || subsDet || auth {
 		needCopy = true
 	}
 	for _, cc := range closedClients {
@@ -510,6 +536,8 @@ func (s *Server) Connz(opts *ConnzOptions) (*Connz, error) {
 		pconns = pconns[:i]
 		totalClients = i
 	}
+	// Total reflects all connections that matched the query, before pagination.
+	c.Total = i
 
 	switch sortOpt {
 	case ByCid, ByStart:
@@ -540,18 +568,10 @@ func (s *Server) Connz(opts *ConnzOptions) (*Connz, error) {
 		sort.Sort(sort.Reverse(SortByRTT{pconns}))
 	}
 
-	minoff := c.Offset
-	maxoff := c.Offset + c.Limit
-
-	maxIndex := totalClients
-
 	// Make sure these are sane.
-	if minoff > maxIndex {
-		minoff = maxIndex
-	}
-	if maxoff > maxIndex {
-		maxoff = maxIndex
-	}
+	maxIndex := totalClients
+	minoff := min(max(c.Offset, 0), maxIndex)
+	maxoff := minoff + min(c.Limit, maxIndex-minoff)
 
 	// Now pare down to the requested size.
 	// TODO(dlc) - for very large number of connections we
@@ -1077,18 +1097,14 @@ func (s *Server) Subsz(opts *SubszOptions) (*Subsz, error) {
 			sub.client.mu.Unlock()
 			i++
 		}
-		minoff := sz.Offset
-		maxoff := sz.Offset + sz.Limit
-
-		maxIndex := i
-
+		// Sort for a consistent order across paged requests, since subs were collected from maps.
+		slices.SortFunc(details, func(a, b SubDetail) int {
+			return cmp.Or(cmp.Compare(a.Cid, b.Cid), strings.Compare(a.Sid, b.Sid), strings.Compare(a.Subject, b.Subject))
+		})
 		// Make sure these are sane.
-		if minoff > maxIndex {
-			minoff = maxIndex
-		}
-		if maxoff > maxIndex {
-			maxoff = maxIndex
-		}
+		maxIndex := i
+		minoff := min(max(sz.Offset, 0), maxIndex)
+		maxoff := minoff + min(sz.Limit, maxIndex-minoff)
 		sz.Subs = details[minoff:maxoff]
 		sz.Total = len(details)
 	} else {
@@ -1296,6 +1312,7 @@ type Varz struct {
 	OCSPResponseCache     *OCSPResponseCacheVarz `json:"ocsp_peer_cache,omitempty"`         // OCSPResponseCache is the state of the OCSP cache
 	SlowConsumersStats    *SlowConsumersStats    `json:"slow_consumer_stats"`               // SlowConsumersStats are statistics about all detected Slow Consumer
 	StaleConnectionStats  *StaleConnectionStats  `json:"stale_connection_stats,omitempty"`  // StaleConnectionStats are statistics about all detected Stale Connections
+	DiskIOWaitStats       *DiskIOWaitStats       `json:"disk_io_wait_stats"`                // DiskIOWaitStats are statistics about disk I/O semaphore contention
 	Proxies               *ProxiesOptsVarz       `json:"proxies,omitempty"`                 // Proxies hold information about network proxy devices
 	TLSCertNotAfter       time.Time              `json:"tls_cert_not_after,omitzero"`       // TLSCertNotAfter is the expiration date of the TLS certificate of this server
 }
@@ -1455,6 +1472,14 @@ type StaleConnectionStats struct {
 	Leafs    uint64 `json:"leafs"`    // Leafs is how many Leafnode connections became stale connections
 }
 
+// DiskIOWaitStats contains information about disk I/O semaphore contention.
+type DiskIOWaitStats struct {
+	Waiters     int64  `json:"waiters"`       // Waiters is the number of goroutines waiting on the dios
+	Waits       uint64 `json:"waits"`         // Waits is the number of dios acquires that had to wait
+	WaitTime    uint64 `json:"wait_time"`     // WaitTime is the cumulative time spent waiting for dios
+	MaxWaitTime uint64 `json:"max_wait_time"` // MaxWaitTime is the longest observed wait
+}
+
 func myUptime(d time.Duration) string {
 	// Just use total seconds for uptime, and display days / years
 	tsecs := d / time.Second
@@ -1583,9 +1608,16 @@ func (s *Server) updateJszVarz(js *jetStream, v *JetStreamVarz, doConfig bool) {
 	v.Limits = &s.getOpts().JetStreamLimits
 	if mg := js.getMetaGroup(); mg != nil {
 		if ci := s.raftNodeToClusterInfo(mg); ci != nil {
-			v.Meta = &MetaClusterInfo{Name: ci.Name, Leader: ci.Leader, Peer: getHash(ci.Leader), Size: mg.ClusterSize()}
-			if ci.Leader == s.info.Name {
-				v.Meta.Replicas = ci.Replicas
+			v.Meta = &MetaClusterInfo{
+				Name:         ci.Name,
+				Leader:       ci.Leader,
+				Replicas:     ci.Replicas,
+				Size:         mg.ClusterSize(),
+				QuorumNeeded: mg.QuorumNeeded(),
+				Rescue:       mg.InRescue(),
+			}
+			if ci.Leader != _EMPTY_ {
+				v.Meta.Peer = getHash(ci.Leader)
 			}
 			if ipq := s.jsAPIRoutedReqs; ipq != nil {
 				v.Meta.PendingRequests = ipq.len()
@@ -1746,34 +1778,40 @@ func (s *Server) createVarz(pcpu float64, rss int64) *Varz {
 		}
 		varz.Gateway.Gateways = rgwa
 	}
-	if l := len(ln.Remotes); l > 0 {
-		rlna := make([]RemoteLeafOptsVarz, l)
-		for i, r := range ln.Remotes {
-			var deny *DenyRules
-			if len(r.DenyImports) > 0 || len(r.DenyExports) > 0 {
-				deny = &DenyRules{
-					Imports: r.DenyImports,
-					Exports: r.DenyExports,
-				}
-			}
-			remoteTlsOCSPPeerVerify := s.ocspPeerVerify && r.tlsConfigOpts != nil && r.tlsConfigOpts.OCSPPeerConfig != nil && r.tlsConfigOpts.OCSPPeerConfig.Verify
-
-			rlna[i] = RemoteLeafOptsVarz{
-				LocalAccount:      r.LocalAccount,
-				URLs:              urlsToStrings(r.URLs),
-				TLSTimeout:        r.TLSTimeout,
-				Deny:              deny,
-				TLSOCSPPeerVerify: remoteTlsOCSPPeerVerify,
-			}
-		}
-		varz.LeafNode.Remotes = rlna
-	}
-
 	// Finish setting it up with fields that can be updated during
 	// configuration reload and runtime.
 	s.updateVarzConfigReloadableFields(varz)
 	s.updateVarzRuntimeFields(varz, true, pcpu, rss)
 	return varz
+}
+
+// Builds the list of remote leafnodes for Varz from the given options.
+// Server lock is held on entry.
+func (s *Server) varzLeafNodeRemotes(opts *Options) []RemoteLeafOptsVarz {
+	l := len(opts.LeafNode.Remotes)
+	if l == 0 {
+		return nil
+	}
+	rlna := make([]RemoteLeafOptsVarz, l)
+	for i, r := range opts.LeafNode.Remotes {
+		var deny *DenyRules
+		if len(r.DenyImports) > 0 || len(r.DenyExports) > 0 {
+			deny = &DenyRules{
+				Imports: r.DenyImports,
+				Exports: r.DenyExports,
+			}
+		}
+		remoteTlsOCSPPeerVerify := s.ocspPeerVerify && r.tlsConfigOpts != nil && r.tlsConfigOpts.OCSPPeerConfig != nil && r.tlsConfigOpts.OCSPPeerConfig.Verify
+
+		rlna[i] = RemoteLeafOptsVarz{
+			LocalAccount:      r.LocalAccount,
+			URLs:              urlsToStrings(r.URLs),
+			TLSTimeout:        r.TLSTimeout,
+			Deny:              deny,
+			TLSOCSPPeerVerify: remoteTlsOCSPPeerVerify,
+		}
+	}
+	return rlna
 }
 
 func urlsToStrings(urls []*url.URL) []string {
@@ -1829,6 +1867,7 @@ func (s *Server) updateVarzConfigReloadableFields(v *Varz) {
 	v.Cluster.TLSCertNotAfter = tlsCertNotAfter(opts.Cluster.TLSConfig)
 	v.Gateway.TLSCertNotAfter = tlsCertNotAfter(opts.Gateway.TLSConfig)
 	v.LeafNode.TLSCertNotAfter = tlsCertNotAfter(opts.LeafNode.TLSConfig)
+	v.LeafNode.Remotes = s.varzLeafNodeRemotes(opts)
 	v.MQTT.TLSCertNotAfter = tlsCertNotAfter(opts.MQTT.TLSConfig)
 	v.Websocket.TLSCertNotAfter = tlsCertNotAfter(opts.Websocket.TLSConfig)
 
@@ -1843,6 +1882,15 @@ func (s *Server) updateVarzConfigReloadableFields(v *Varz) {
 		v.Proxies.Trusted = trusted
 	} else {
 		v.Proxies = nil
+	}
+
+	if cfg := v.JetStream.Config; cfg != nil {
+		if opts.JetStreamMaxMemory > 0 {
+			cfg.MaxMemory = opts.JetStreamMaxMemory
+		}
+		if opts.JetStreamMaxStore > 0 {
+			cfg.MaxStore = opts.JetStreamMaxStore
+		}
 	}
 }
 
@@ -1967,6 +2015,19 @@ func (s *Server) updateVarzRuntimeFields(v *Varz, forceUpdate bool, pcpu float64
 				stats.Unknowns,
 			}
 		}
+	}
+	v.DiskIOWaitStats = diskIOWaitStats(s.dios)
+}
+
+func diskIOWaitStats(d *diskIOSemaphore) *DiskIOWaitStats {
+	if d == nil {
+		return &DiskIOWaitStats{}
+	}
+	return &DiskIOWaitStats{
+		Waiters:     d.waiters.Load(),
+		Waits:       d.waits.Load(),
+		WaitTime:    d.waitNanos.Load(),
+		MaxWaitTime: d.maxWaitNanos.Load(),
 	}
 }
 
@@ -2405,6 +2466,7 @@ type LeafInfo struct {
 	NumSubs     uint32     `json:"subscriptions"`
 	Subs        []string   `json:"subscriptions_list,omitempty"`
 	Compression string     `json:"compression,omitempty"`
+	Websocket   bool       `json:"websocket,omitempty"`
 	Proxy       *ProxyInfo `json:"proxy,omitempty"`
 }
 
@@ -2449,6 +2511,7 @@ func (s *Server) Leafz(opts *LeafzOptions) (*Leafz, error) {
 				OutBytes:    ln.outBytes,
 				NumSubs:     uint32(len(ln.subs)),
 				Compression: ln.leaf.compression,
+				Websocket:   ln.isWebsocket(),
 				Proxy:       createProxyInfo(ln),
 			}
 			if opts != nil && opts.Subscriptions {
@@ -2573,21 +2636,11 @@ func ResponseHandler(w http.ResponseWriter, r *http.Request, data []byte) {
 }
 
 // handleResponse handles responses for monitoring routes with a specific HTTP status code.
-func handleResponse(code int, w http.ResponseWriter, r *http.Request, data []byte) {
-	// Get callback from request
-	callback := r.URL.Query().Get("callback")
-	if callback != _EMPTY_ {
-		// Response for JSONP
-		w.Header().Set("Content-Type", "application/javascript")
-		w.WriteHeader(code)
-		fmt.Fprintf(w, "%s(%s)", callback, data)
-	} else {
-		// Otherwise JSON
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.WriteHeader(code)
-		w.Write(data)
-	}
+func handleResponse(code int, w http.ResponseWriter, _ *http.Request, data []byte) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.WriteHeader(code)
+	w.Write(data)
 }
 
 func (reason ClosedState) String() string {
@@ -2971,14 +3024,15 @@ type JSzOptions struct {
 // HealthzOptions are options passed to Healthz
 type HealthzOptions struct {
 	// Deprecated: Use JSEnabledOnly instead
-	JSEnabled     bool   `json:"js-enabled,omitempty"`
-	JSEnabledOnly bool   `json:"js-enabled-only,omitempty"`
-	JSServerOnly  bool   `json:"js-server-only,omitempty"`
-	JSMetaOnly    bool   `json:"js-meta-only,omitempty"`
-	Account       string `json:"account,omitempty"`
-	Stream        string `json:"stream,omitempty"`
-	Consumer      string `json:"consumer,omitempty"`
-	Details       bool   `json:"details,omitempty"`
+	JSEnabled            bool   `json:"js-enabled,omitempty"`
+	JSEnabledOnly        bool   `json:"js-enabled-only,omitempty"`
+	JSServerOnly         bool   `json:"js-server-only,omitempty"`
+	JSMetaOnly           bool   `json:"js-meta-only,omitempty"`
+	LeafRemotesConnected bool   `json:"leaf-remotes-connected,omitempty"`
+	Account              string `json:"account,omitempty"`
+	Stream               string `json:"stream,omitempty"`
+	Consumer             string `json:"consumer,omitempty"`
+	Details              bool   `json:"details,omitempty"`
 }
 
 // ProfilezOptions are options passed to Profilez
@@ -3069,6 +3123,8 @@ type MetaClusterInfo struct {
 	Peer            string             `json:"peer,omitempty"`     // Peer is unique ID of the leader
 	Replicas        []*PeerInfo        `json:"replicas,omitempty"` // Replicas is a list of known peers
 	Size            int                `json:"cluster_size"`       // Size is the known size of the cluster
+	QuorumNeeded    int                `json:"quorum_needed"`      // QuorumNeeded is this server's current effective quorum size
+	Rescue          bool               `json:"rescue,omitempty"`   // Rescue indicates the quorum is unsafely lowered by an active rescue
 	Pending         int                `json:"pending"`            // Pending is how many RAFT messages are not yet processed
 	PendingRequests int                `json:"pending_requests"`   // PendingRequests is how many CRUD operations are queued for processing
 	PendingInfos    int                `json:"pending_infos"`      // PendingInfos is how many info operations are queued for processing
@@ -3137,7 +3193,9 @@ func (s *Server) accountDetail(jsa *jsAccount, optStreams, optConsumers, optDire
 			ci := js.clusterInfo(rgroup)
 			var cfg *StreamConfig
 			if optCfg {
-				c := stream.config()
+				// Report the config as requested, the stream can still be running at its origin.
+				// Must be consistent with the desired state reported as part of the cluster info.
+				c := js.targetStreamConfig(stream, stream.config())
 				cfg = &c
 			}
 			// Skip if we are only looking for stream leaders.
@@ -3185,7 +3243,7 @@ func (s *Server) accountDetail(jsa *jsAccount, optStreams, optConsumers, optDire
 						if !optCfg {
 							cInfo.Config = nil
 						}
-						sdet.DirectConsumer = append(sdet.Consumer, cInfo)
+						sdet.DirectConsumer = append(sdet.DirectConsumer, cInfo)
 					}
 				}
 			}
@@ -3289,9 +3347,16 @@ func (s *Server) Jsz(opts *JSzOptions) (*JSInfo, error) {
 
 	if mg := js.getMetaGroup(); mg != nil {
 		if ci := s.raftNodeToClusterInfo(mg); ci != nil {
-			jsi.Meta = &MetaClusterInfo{Name: ci.Name, Leader: ci.Leader, Peer: getHash(ci.Leader), Size: mg.ClusterSize()}
-			if isLeader {
-				jsi.Meta.Replicas = ci.Replicas
+			jsi.Meta = &MetaClusterInfo{
+				Name:         ci.Name,
+				Leader:       ci.Leader,
+				Replicas:     ci.Replicas,
+				Size:         mg.ClusterSize(),
+				QuorumNeeded: mg.QuorumNeeded(),
+				Rescue:       mg.InRescue(),
+			}
+			if ci.Leader != _EMPTY_ {
+				jsi.Meta.Peer = getHash(ci.Leader)
 			}
 			if ipq := s.jsAPIRoutedReqs; ipq != nil {
 				jsi.Meta.PendingRequests = ipq.len()
@@ -3541,6 +3606,10 @@ func (s *Server) HandleHealthz(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
+	leafRemotesConnected, err := decodeBool(w, r, "leaf-remotes-connected")
+	if err != nil {
+		return
+	}
 
 	includeDetails, err := decodeBool(w, r, "details")
 	if err != nil {
@@ -3548,14 +3617,15 @@ func (s *Server) HandleHealthz(w http.ResponseWriter, r *http.Request) {
 	}
 
 	hs := s.healthz(&HealthzOptions{
-		JSEnabled:     jsEnabled,
-		JSEnabledOnly: jsEnabledOnly,
-		JSServerOnly:  jsServerOnly,
-		JSMetaOnly:    jsMetaOnly,
-		Account:       r.URL.Query().Get("account"),
-		Stream:        r.URL.Query().Get("stream"),
-		Consumer:      r.URL.Query().Get("consumer"),
-		Details:       includeDetails,
+		JSEnabled:            jsEnabled,
+		JSEnabledOnly:        jsEnabledOnly,
+		JSServerOnly:         jsServerOnly,
+		JSMetaOnly:           jsMetaOnly,
+		LeafRemotesConnected: leafRemotesConnected,
+		Account:              r.URL.Query().Get("account"),
+		Stream:               r.URL.Query().Get("stream"),
+		Consumer:             r.URL.Query().Get("consumer"),
+		Details:              includeDetails,
 	})
 
 	code := hs.StatusCode
@@ -3578,6 +3648,7 @@ func (s *Server) HandleHealthz(w http.ResponseWriter, r *http.Request) {
 // Generate health status.
 func (s *Server) healthz(opts *HealthzOptions) *HealthStatus {
 	var health = &HealthStatus{Status: "ok"}
+	const na = "unavailable"
 
 	// set option defaults
 	if opts == nil {
@@ -3645,6 +3716,22 @@ func (s *Server) healthz(opts *HealthzOptions) *HealthStatus {
 		return health
 	}
 
+	// If requested, make sure every enabled solicited leafnode remote is connected.
+	if opts.LeafRemotesConnected {
+		if errs := s.disconnectedLeafRemotes(); len(errs) > 0 {
+			health.StatusCode = http.StatusServiceUnavailable
+			health.Status = na
+			if !details {
+				health.Error = errs[0]
+				return health
+			}
+			for _, e := range errs {
+				health.Errors = append(health.Errors, HealthzError{Type: HealthzErrorConn, Error: e})
+			}
+			return health
+		}
+	}
+
 	// If JSServerOnly is true, then do not check further accounts, streams and consumers.
 	if opts.JSServerOnly {
 		return health
@@ -3659,7 +3746,6 @@ func (s *Server) healthz(opts *HealthzOptions) *HealthStatus {
 
 	// Access the Jetstream state to perform additional checks.
 	js := s.getJetStream()
-	const na = "unavailable"
 	if !js.isEnabled() {
 		health.StatusCode = http.StatusServiceUnavailable
 		health.Status = na
@@ -3700,6 +3786,29 @@ func (s *Server) healthz(opts *HealthzOptions) *HealthStatus {
 				accFound = true
 			}
 			acc, err := s.LookupAccount(fi.Name())
+			// Expired accounts are not a JetStream health problem; skip them when
+			// scanning all accounts. Still surface an error if this account was
+			// explicitly requested — including the err==nil + IsExpired() case.
+			expired := (err != nil && errors.Is(err, ErrAccountExpired)) || (err == nil && acc.IsExpired())
+			if expired {
+				if opts.Account == _EMPTY_ {
+					continue
+				}
+				msg := fmt.Sprintf("JetStream account '%s' is expired", fi.Name())
+				if !details {
+					health.Status = na
+					health.Error = msg
+					return health
+				}
+				health.Errors = append(health.Errors, HealthzError{
+					Type:    HealthzErrorAccount,
+					Account: fi.Name(),
+					Error:   msg,
+				})
+				// Return so later stream/consumer not-found checks do not
+				// replace this with a misleading 404 for assets we skipped.
+				return health
+			}
 			if err != nil {
 				if !details {
 					health.Status = na
@@ -3754,11 +3863,8 @@ func (s *Server) healthz(opts *HealthzOptions) *HealthStatus {
 				if streamFound {
 					// if consumer option is passed, verify that the consumer exists on stream
 					if opts.Consumer != _EMPTY_ {
-						for _, cons := range s.consumers {
-							if cons.name == opts.Consumer {
-								consumerFound = true
-								break
-							}
+						if s.lookupConsumer(opts.Consumer) != nil {
+							consumerFound = true
 						}
 					}
 					break
@@ -3836,11 +3942,16 @@ func (s *Server) healthz(opts *HealthzOptions) *HealthStatus {
 		metaUnhealthy = !meta.Healthy()
 		metaWerr = meta.GetWriteErr()
 	}
+	// Surface an application-level meta write error (e.g. an undecodable meta entry)
+	// in addition to the node-level write error above.
+	metaApplyErr := js.getMetaWriteErr()
 	metaRecovering := js.isMetaRecovering()
-	if meta == nil || metaNoLeader || metaClosed || metaUnhealthy || metaWerr != nil || metaRecovering {
+	if meta == nil || metaNoLeader || metaClosed || metaUnhealthy || metaWerr != nil || metaApplyErr != nil || metaRecovering {
 		var desc string
 		if metaWerr != nil {
 			desc = fmt.Sprintf("JetStream meta layer write error: %v", metaWerr)
+		} else if metaApplyErr != nil {
+			desc = fmt.Sprintf("JetStream meta layer apply error: %v", metaApplyErr)
 		} else if metaClosed {
 			desc = "JetStream meta layer is not running"
 		} else if meta != nil && metaRecovering {
@@ -3998,6 +4109,28 @@ func (s *Server) healthz(opts *HealthzOptions) *HealthStatus {
 	// Use our copy to traverse so we do not need to hold the js lock.
 	for accName, asa := range streams {
 		acc, err := s.LookupAccount(accName)
+		// Expired accounts are not a JetStream health problem; skip them when
+		// scanning all accounts. Still surface an error if this account was
+		// explicitly requested — including the err==nil + IsExpired() case.
+		expired := (err != nil && errors.Is(err, ErrAccountExpired)) || (err == nil && acc.IsExpired())
+		if expired {
+			if opts.Account == _EMPTY_ {
+				continue
+			}
+			msg := fmt.Sprintf("JetStream account %q is expired", accName)
+			if !details {
+				health.Status = na
+				health.Error = msg
+				return health
+			}
+			health.Errors = append(health.Errors, HealthzError{
+				Type:    HealthzErrorAccount,
+				Account: accName,
+				Error:   msg,
+			})
+			// Return so later health checks do not obscure the expired account.
+			return health
+		}
 		if err != nil && len(asa) > 0 {
 			if !details {
 				health.Status = na
@@ -4034,7 +4167,7 @@ func (s *Server) healthz(opts *HealthzOptions) *HealthStatus {
 			mset, _ := acc.lookupStream(stream)
 			// Now check consumers.
 			for consumer, ca := range sa.consumers {
-				if err := js.isConsumerHealthy(mset, consumer, ca); err != nil {
+				if err := js.isConsumerHealthy(mset, sa, consumer, ca); err != nil {
 					if !details {
 						health.Status = na
 						health.Error = fmt.Sprintf("JetStream consumer '%s > %s > %s' is not current: %s", acc, stream, consumer, err)
@@ -4257,7 +4390,7 @@ func (s *Server) Raftz(opts *RaftzOptions) *RaftzStatus {
 			PTerm:         n.pterm,
 			PIndex:        n.pindex,
 			SystemAcc:     n.IsSystemAccount(),
-			TrafficAcc:    n.acc.GetName(),
+			TrafficAcc:    n.t.Account().GetName(),
 			IPQPropLen:    n.prop.len(),
 			IPQEntryLen:   n.entry.len(),
 			IPQRespLen:    n.resp.len(),
@@ -4270,9 +4403,10 @@ func (s *Server) Raftz(opts *RaftzOptions) *RaftzStatus {
 			if id == n.id {
 				continue
 			}
+			kp := n.membChange == nil || n.membChange.peer != id
 			peer := RaftzGroupPeer{
 				Name:                s.serverNameForNode(id),
-				Known:               p.kp,
+				Known:               kp,
 				LastReplicatedIndex: p.li,
 			}
 			if !p.ts.IsZero() {
@@ -4285,4 +4419,39 @@ func (s *Server) Raftz(opts *RaftzOptions) *RaftzStatus {
 	}
 
 	return &infos
+}
+
+// disconnectedLeafRemotes returns a description of each enabled solicited
+// leafnode remote that does not currently have an established connection.
+func (s *Server) disconnectedLeafRemotes() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.leafRemoteCfgs) == 0 {
+		return nil
+	}
+	connected := make(map[*leafNodeCfg]struct{}, len(s.leafs))
+	for _, c := range s.leafs {
+		c.mu.Lock()
+		if c.leaf != nil && c.leaf.remote != nil {
+			connected[c.leaf.remote] = struct{}{}
+		}
+		c.mu.Unlock()
+	}
+	var errs []string
+	for cfg := range s.leafRemoteCfgs {
+		if !cfg.stillValid() {
+			continue
+		}
+		if _, ok := connected[cfg]; !ok {
+			// Only report the account and redacted URLs. The remote name also includes
+			// the credentials file path, which should not be exposed on this endpoint.
+			acc := cfg.LocalAccount
+			if acc == _EMPTY_ {
+				acc = globalAccountName
+			}
+			errs = append(errs, fmt.Sprintf("leafnode remote for account %q (urls=%q) is not connected", acc, redactURLList(cfg.URLs)))
+		}
+	}
+	sort.Strings(errs)
+	return errs
 }

@@ -1523,7 +1523,7 @@ func (app *BaseApp) registerBaseHooks() {
 		Priority: 999,
 	})
 
-	app.Cron().Add("__pbDBOptimize__", "0 0 * * *", func() {
+	app.Cron().Add("__pbDBOptimize__", "0 */12 * * *", func() {
 		_, execErr := app.NonconcurrentDB().NewQuery("PRAGMA wal_checkpoint(TRUNCATE)").Execute()
 		if execErr != nil {
 			app.Logger().Warn("Failed to run periodic PRAGMA wal_checkpoint for the main DB", slog.String("error", execErr.Error()))
@@ -1534,9 +1534,15 @@ func (app *BaseApp) registerBaseHooks() {
 			app.Logger().Warn("Failed to run periodic PRAGMA wal_checkpoint for the auxiliary DB", slog.String("error", execErr.Error()))
 		}
 
-		_, execErr = app.NonconcurrentDB().NewQuery("PRAGMA optimize").Execute()
+		// the default mask 0xfffe + 0x10000 to check all tables, not just recently queried ones
+		_, execErr = app.NonconcurrentDB().NewQuery("PRAGMA optimize=0x1fffe").Execute()
 		if execErr != nil {
-			app.Logger().Warn("Failed to run periodic PRAGMA optimize", slog.String("error", execErr.Error()))
+			app.Logger().Warn("Failed to run periodic PRAGMA optimize for the main DB", slog.String("error", execErr.Error()))
+		}
+
+		_, execErr = app.AuxNonconcurrentDB().NewQuery("PRAGMA optimize=0x1fffe").Execute()
+		if execErr != nil {
+			app.Logger().Warn("Failed to run periodic PRAGMA optimize for the auxiliary DB", slog.String("error", execErr.Error()))
 		}
 	})
 

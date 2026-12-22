@@ -401,6 +401,7 @@ func (f *FileField) Intercept(
 		return actionFunc()
 	}
 }
+
 func (f *FileField) getLatestOldValue(app App, record *Record) any {
 	if !record.IsNew() {
 		latestOriginal, err := app.FindRecordById(record.Collection(), cast.ToString(record.LastSavedPK()))
@@ -450,32 +451,90 @@ func (f *FileField) afterRecordExecuteFailure(ctx context.Context, app App, reco
 	return deleteErr
 }
 
-func (f *FileField) deleteEmptyRecordDir(app App, record *Record) error {
-	fsys, err := app.NewFilesystem()
+// validateRecordForFilesOP performs minimal checks to ensure that
+// the record can be safely utilized for file operations.
+//
+// This is mostly an extra precaution to prevent misuse and conflicts
+// with the internal expectations in case of custom hooks or skipped validators.
+func (f *FileField) validateRecordForFilesOP(app App, record *Record) error {
+	if !record.IsNew() {
+		return nil
+	}
+
+	if record.Id == "" {
+		return validation.Errors{FieldNameId: validation.NewError("validation_missing_id", "The record id is missing.")}
+	}
+
+	idField, ok := record.Collection().Fields.GetByName(FieldNameId).(*TextField)
+	if !ok {
+		return validation.Errors{FieldNameId: errors.New("expect TextField instance for the id field")}
+	}
+
+	err := idField.ValidatePlainValue(record.Id)
 	if err != nil {
-		return err
-	}
-	defer fsys.Close()
-	fsys.SetContext(context.Background()) // to ensure that it always run
-
-	dir := record.BaseFilesPath()
-
-	if !fsys.IsEmptyDir(dir) {
-		return nil // no-op
+		return validation.Errors{FieldNameId: err}
 	}
 
-	err = fsys.Delete(dir)
-	if err != nil && !errors.Is(err, filesystem.ErrNotFound) {
-		return err
+	err = validators.UniqueId(app.DB(), record.TableName())(record.Id)
+	if err != nil {
+		return validation.Errors{FieldNameId: err}
 	}
 
 	return nil
+}
+
+func (f *FileField) deleteEmptyRecordDir(app App, record *Record) error {
+	return app.RunInTransaction(func(txApp App) error {
+		err := f.validateRecordForFilesOP(txApp, record)
+		if err != nil {
+			return err
+		}
+
+		fsys, err := txApp.NewFilesystem()
+		if err != nil {
+			return err
+		}
+		defer fsys.Close()
+		fsys.SetContext(context.Background()) // to ensure that it always run
+
+		dir := record.BaseFilesPath()
+
+		if !fsys.IsEmptyDir(dir) {
+			return nil // no-op
+		}
+
+		err = fsys.Delete(dir)
+		if err != nil && !errors.Is(err, filesystem.ErrNotFound) {
+			return err
+		}
+
+		return nil
+	})
+}
+
+func (f *FileField) rememberFilesToDelete(app App, record *Record, oldValue any) {
+	old := list.ToInterfaceSlice(f.extractPlainStrings(f.toSliceValue(oldValue)))
+	new := list.ToInterfaceSlice(f.extractPlainStrings(f.toSliceValue(record.GetRaw(f.Name))))
+	diff := f.excludeFiles(old, new)
+
+	toDelete, _ := record.GetRaw(deletedFilesPrefix + f.Name).([]string)
+
+	for _, del := range diff {
+		toDelete = append(toDelete, f.getFileName(del))
+	}
+
+	record.SetRaw(deletedFilesPrefix+f.Name, toDelete)
 }
 
 func (f *FileField) processFilesToDelete(ctx context.Context, app App, record *Record) error {
 	markedForDelete, _ := record.GetRaw(deletedFilesPrefix + f.Name).([]string)
 	if len(markedForDelete) == 0 {
 		return nil
+	}
+
+	err := f.validateRecordForFilesOP(app, record)
+	if err != nil {
+		return err
 	}
 
 	old := list.ToInterfaceSlice(markedForDelete)
@@ -494,28 +553,15 @@ func (f *FileField) processFilesToDelete(ctx context.Context, app App, record *R
 	return err
 }
 
-func (f *FileField) rememberFilesToDelete(app App, record *Record, oldValue any) {
-	old := list.ToInterfaceSlice(f.extractPlainStrings(f.toSliceValue(oldValue)))
-	new := list.ToInterfaceSlice(f.extractPlainStrings(f.toSliceValue(record.GetRaw(f.Name))))
-	diff := f.excludeFiles(old, new)
-
-	toDelete, _ := record.GetRaw(deletedFilesPrefix + f.Name).([]string)
-
-	for _, del := range diff {
-		toDelete = append(toDelete, f.getFileName(del))
-	}
-
-	record.SetRaw(deletedFilesPrefix+f.Name, toDelete)
-}
-
 func (f *FileField) processFilesToUpload(ctx context.Context, app App, record *Record) error {
 	uploads := f.extractUploadableFiles(f.toSliceValue(record.GetRaw(f.Name)))
 	if len(uploads) == 0 {
 		return nil
 	}
 
-	if record.Id == "" {
-		return errors.New("uploading files requires the record to have a valid nonempty id")
+	err := f.validateRecordForFilesOP(app, record)
+	if err != nil {
+		return err
 	}
 
 	fsys, err := app.NewFilesystem()
@@ -525,11 +571,13 @@ func (f *FileField) processFilesToUpload(ctx context.Context, app App, record *R
 	defer fsys.Close()
 	fsys.SetContext(ctx)
 
+	baseFilesPath := record.BaseFilesPath()
+
 	var failed []error     // list of upload errors
 	var succeeded []string // list of uploaded file names
 
 	for _, upload := range uploads {
-		path := record.BaseFilesPath() + "/" + upload.Name
+		path := baseFilesPath + "/" + upload.Name
 		if err := fsys.UploadFile(upload, path); err == nil {
 			succeeded = append(succeeded, upload.Name)
 		} else {
@@ -578,8 +626,9 @@ func (f *FileField) deleteFilesByNamesList(ctx context.Context, app App, record 
 		return nil, nil // nothing to delete
 	}
 
-	if record.Id == "" {
-		return filenames, errors.New("the record doesn't have an id")
+	err := f.validateRecordForFilesOP(app, record)
+	if err != nil {
+		return filenames, err
 	}
 
 	fsys, err := app.NewFilesystem()

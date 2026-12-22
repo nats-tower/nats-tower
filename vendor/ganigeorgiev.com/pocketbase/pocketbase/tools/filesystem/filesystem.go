@@ -504,18 +504,18 @@ func (s *System) DeletePrefix(prefix string) []error {
 // to ensure that the checked prefix is a "directory".
 //
 // Returns "false" in case it has at least one file, otherwise - "true".
-func (s *System) IsEmptyDir(dir string) bool {
-	if dir != "" && !strings.HasSuffix(dir, "/") {
-		dir += "/"
+func (s *System) IsEmptyDir(dirPrefix string) bool {
+	if dirPrefix != "" && !strings.HasSuffix(dirPrefix, "/") {
+		dirPrefix += "/"
 	}
 
 	iter := s.bucket.List(&blob.ListOptions{
-		Prefix: dir,
+		Prefix: dirPrefix,
 	})
 
 	_, err := iter.Next(s.ctx)
 
-	return err != nil && errors.Is(err, io.EOF)
+	return err == io.EOF
 }
 
 var inlineServeContentTypes = []string{

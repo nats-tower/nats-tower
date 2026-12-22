@@ -56,11 +56,13 @@ For the cases where transactions are really needed, users can utilize the [Batch
 <details>
 <summary><strong>List/Search side-channel attacks</strong></summary>
 
-Over the years we've implemented several extra checks to minimize the risk of List/Search side-channel attacks (see especially [v0.32.0](https://ganigeorgiev.com/pocketbase/pocketbase/blob/master/CHANGELOG_23_39.md#v0320)) but users need to be aware that all client-side filtered fields are technically subject to timing attacks _(whether they are practical or not is a different topic)_.
+Over the years we've implemented several extra checks to minimize the risk of List/Search side-channel attacks (see especially [v0.32.0](https://ganigeorgiev.com/pocketbase/pocketbase/blob/master/CHANGELOG_23_39.md#v0320)) but users need to be aware that all client-side filtered fields are technically subject to side-channel attacks _(whether they are practical or not is a different topic)_.
 
 This is by design and it is accepted tradeoff between performance, security and usability.
 
-If you are concerned about timing attacks and have security sensitive collection data such as `secret`, `code`, `token`, etc. then the general recommendation is to mark their related fields as "Hidden" in order to disallow use in client-side filters.
+If you are concerned about side-channel attacks based on response timing, information disclosure through enumeration, or other similar heuristics, feel free to open a regular public discussion and we can evaluate the available options and eventually add extra guards **when it is cheap to implement and doesn't hurt the usability**.
+
+Nevertheless, the general recommendation for situations where you need to store security critical data such as tokens/secrets/codes/etc. is to mark the related collection fields as "Hidden" or move them to a separate restricted collection (and maybe configure a proper rate limit rule to further make such attacks even less practical).
 </details>
 
 <details>
